@@ -32,6 +32,8 @@ package com.godot.game;
 
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.GodotActivity;
+import org.godotengine.godot.GodotFragment;
+import org.godotengine.godot.plugin.GodotPlugin;
 
 import org.fmod.FMOD;
 
@@ -47,6 +49,7 @@ import org.json.JSONObject;
 
 import androidx.activity.EdgeToEdge;
 import androidx.core.splashscreen.SplashScreen;
+import androidx.lifecycle.Lifecycle;
 
 import com.godot.game.steam.cloud.SteamCleanExitTracker;
 
@@ -65,6 +68,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Template activity for Godot Android builds.
@@ -81,10 +85,14 @@ public class GodotApp extends GodotActivity {
 	private static volatile boolean currentWindowFocused;
 	private static volatile boolean currentResumed;
 	private File gameDir;
+	private boolean redirectingBeforeEngine;
 	private android.view.OrientationEventListener orientationEventListener;
 	private InGameOverlayController inGameOverlayController;
 	private final HighRefreshRateController highRefreshRateController = new HighRefreshRateController();
 	private FloatingMouseInputController floatingMouseInputController;
+	private BuiltinKeyboardController builtinKeyboardController;
+	private GodotKeyboardHost keyboardHostPlugin;
+	private GodotInputSourceHost inputSourceHostPlugin;
 
 	static {
 		Log.i(TAG, "DIAG GodotApp static init begin versionCode=" + BuildConfig.VERSION_CODE + " versionName=" + BuildConfig.VERSION_NAME + " flavor=" + BuildConfig.FLAVOR);
@@ -123,29 +131,74 @@ public class GodotApp extends GodotActivity {
 	@Override
 	public void onCreate(Bundle savedInstanceState) {
 		Log.i(TAG, "DIAG GodotApp.onCreate begin savedInstanceState=" + (savedInstanceState != null) + " intent=" + describeIntent(getIntent()));
+		if (!ExtraSettingsPreferences.isFirstRunSetupCompleted(this)) {
+			Log.i("GODOT", "First-run setup is incomplete; redirecting GodotApp launch to GameSettingsActivity.");
+			Intent settingsIntent = new Intent(this, GameSettingsActivity.class);
+			redirectBeforeGodot(settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+			return;
+		}
+
+		GameLaunchPreparationManager preparation = new GameLaunchPreparationManager(this);
+		File modsRoot = preparation.takePreparedRoot(getIntent());
+		if (modsRoot == null) {
+			deferLaunch();
+			return;
+		}
+		try {
+			preparation.verifyPreparedFiles();
+		} catch (IOException changed) {
+			Log.w(TAG, "Prepared artifacts changed; returning to background preparation.", changed);
+			deferLaunch();
+			return;
+		}
+		try {
+			// Never roll back an interrupted install on the UI thread. A clean lease is held
+			// through native creation so an installer cannot slip in after the final check.
+			boolean started = new ModInstallStore(getFilesDir(), modsRoot).withCleanRoot(() -> {
+				configureGameBeforeGodot();
+				super.onCreate(savedInstanceState);
+			});
+			if (!started) {
+				deferLaunch();
+				return;
+			}
+		} catch (ModInstallStore.BusyException busy) {
+			Log.i(TAG, "MOD installation still in progress; deferring Godot startup.");
+			deferLaunch();
+			return;
+		} catch (IOException exception) {
+			throw new IllegalStateException("Cannot start Godot before MOD installation recovery succeeds.", exception);
+		}
+		applyConfiguredScreenOrientation();
+		currentInstance = this;
+		currentWindowFocused = hasWindowFocus();
+		logGodotAppLaunchSnapshot("onCreate_after_super");
+		requestDisplayRefreshRate("onCreate_after_super");
+		scheduleInGameOverlayAttach("onCreate_after_super");
+		floatingMouseInputController = new FloatingMouseInputController(this);
+		builtinKeyboardController = new BuiltinKeyboardController(this);
+		Log.i(TAG, "DIAG GodotApp.onCreate end windowFocused=" + currentWindowFocused);
+	}
+
+	private void deferLaunch() {
+		redirectBeforeGodot(copyRetryArguments(getIntent(), new Intent(this, GodotLaunchRetryActivity.class)));
+	}
+
+	private void configureGameBeforeGodot() {
 		AndroidRuntimeEnvironment.configure(this, TAG);
 		Sts2LogcatCollector.startForSelectedProfile(this);
 		gameDir = new LaunchProfileManager(this).getSelectedGameDir();
 		logGodotAppLaunchSnapshot("onCreate_after_logcat_start");
-		SplashScreen.installSplashScreen(this);
-		if (!ExtraSettingsPreferences.isFirstRunSetupCompleted(this)) {
-			// Even when redirecting away from the game activity, Android requires every
-			// Activity.onCreate() override to call through to super.onCreate(). Skipping
-			// it triggers SuperNotCalledException during ActivityThread.performLaunchActivity.
-			super.onCreate(savedInstanceState);
-			Log.i("GODOT", "First-run setup is incomplete; redirecting GodotApp launch to GameSettingsActivity.");
-			Intent settingsIntent = new Intent(this, GameSettingsActivity.class);
-			settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-			startActivity(settingsIntent);
-			finish();
-			return;
-		}
-		StartupHealthTracker.markGameLaunchStarted(this);
+		GlesShaderCache.Mode cacheMode = RendererPreference.getShaderCacheMode(this);
+		String renderer = RendererPreference.getSelectedRenderer(this);
 		try {
-			new ExtraSettingsRepository(this).ensureAppDirectories();
-		} catch (Throwable throwable) {
-			Log.w(TAG, "Unable to normalize extra-settings directories before launch.", throwable);
+			GlesShaderCache.apply(getFilesDir(), renderer, cacheMode);
+			Log.i(TAG, "GLES shader cache policy: renderer=" + renderer + " requested=" + cacheMode.value);
+		} catch (IOException exception) {
+			Log.w(TAG, "Could not apply GLES shader cache policy: renderer=" + renderer + " requested=" + cacheMode.value, exception);
 		}
+		SplashScreen.installSplashScreen(this);
+		StartupHealthTracker.markGameLaunchStarted(this);
 		applyConfiguredScreenOrientation();
 		EdgeToEdge.enable(this);
 		boolean audioCompatibilityMode = false;
@@ -161,20 +214,33 @@ public class GodotApp extends GodotActivity {
 		} catch (Throwable throwable) {
 			Log.w(TAG, "FMOD init failed; continuing so launcher diagnostics remain available.", throwable);
 		}
-		boolean launchPrepared = getIntent().getBooleanExtra("launch_prepared", false);
-		Log.e(TAG, "DIAG_FORCE GodotApp.onCreate launch_prepared=" + launchPrepared + " forcing_pre_super_prepare=true");
-		ensureLaunchPreparedBeforeGodot(launchPrepared);
+		// TASK-099: fork port - inject Mono SGen GC params before engine init (issue #94 item 2).
 		configureMonoGcParams();
 		logGodotAppLaunchSnapshot("onCreate_before_super");
-		super.onCreate(savedInstanceState);
-		applyConfiguredScreenOrientation();
-		currentInstance = this;
-		currentWindowFocused = hasWindowFocus();
-		logGodotAppLaunchSnapshot("onCreate_after_super");
-		requestDisplayRefreshRate("onCreate_after_super");
-		scheduleInGameOverlayAttach("onCreate_after_super");
-		floatingMouseInputController = new FloatingMouseInputController(this);
-		Log.i(TAG, "DIAG GodotApp.onCreate end windowFocused=" + currentWindowFocused);
+	}
+
+	private void redirectBeforeGodot(Intent target) {
+		redirectingBeforeEngine = true;
+		// Never restore a saved engine fragment on a denied launch. setContentView below
+		// provides the fragment GodotActivity requires without letting it reach onCreate.
+		super.onCreate(null);
+		startActivity(target);
+		finish();
+	}
+
+	@Override
+	public void setContentView(int layoutResId) {
+		super.setContentView(layoutResId);
+		if (redirectingBeforeEngine) {
+			// The 4.5.1 template reuses a GodotFragment already in this container. Cap it
+			// in the *same* transaction as add: even a transient CREATED starts the engine.
+			GodotFragment dormant = new GodotFragment();
+			getSupportFragmentManager().beginTransaction()
+				.setReorderingAllowed(true)
+				.add(org.godotengine.godot.R.id.godot_fragment_container, dormant)
+				.setMaxLifecycle(dormant, Lifecycle.State.INITIALIZED)
+				.commitNow();
+		}
 	}
 
 	private void scheduleInGameOverlayAttach(String reason) {
@@ -393,11 +459,15 @@ public class GodotApp extends GodotActivity {
 		appendSts2LogLevelCommandLineArgs(commandLine);
 		File pckFile = new File(getGameDir(), PCK_FILE_NAME);
 		if (pckFile.isFile()) {
+			// TASK-099: fork port - disable Swappy frame pacing for imported PCK (8acd051).
 			FramePacingOverride.ensurePresent(pckFile.getParentFile());
+			String pckPath = pckFile.getAbsolutePath();
 			commandLine.add("--main-pack");
-			commandLine.add(pckFile.getAbsolutePath());
-			Log.i(TAG, "Loading imported game PCK: " + pckFile.getAbsolutePath());
-			appendAndroidLaunchLog("Loading imported game PCK: " + pckFile.getAbsolutePath());
+			commandLine.add(pckPath);
+			// Godot 4.5 consumes the two arguments above. Mods can read this form via OS.GetCmdlineArgs().
+			commandLine.add("--main-pack=" + pckPath);
+			Log.i(TAG, "Loading imported game PCK: " + pckPath);
+			appendAndroidLaunchLog("Loading imported game PCK: " + pckPath);
 		} else {
 			String bootstrapPck = extractBootstrapPck();
 			if (bootstrapPck != null) {
@@ -548,81 +618,6 @@ public class GodotApp extends GodotActivity {
 		return gameDir;
 	}
 
-	private void ensureLaunchPreparedBeforeGodot(boolean launchPrepared) {
-		CompatPackManager compatPackManager = new CompatPackManager(this);
-		try {
-			compatPackManager.requireSelectedPackReady();
-		} catch (IOException exception) {
-			throw new IllegalStateException("Cannot start Godot with an incomplete compatibility pack.", exception);
-		}
-		File publishDir = new File(getFilesDir(), ".godot/mono/publish/arm64");
-		File entryDll = new File(publishDir, "STS2Mobile.dll");
-		File gameDll = new File(publishDir, "sts2.dll");
-		File overlay = new File(getFilesDir(), "port_compat.pck");
-		boolean compatEnabled = compatPackManager.isCompatPackEnabled();
-		boolean needsPrepare = !launchPrepared || (compatEnabled && (!entryDll.isFile() || !overlay.isFile())) || !gameDll.isFile();
-		Log.e(TAG, "DIAG_FORCE GodotApp.ensureLaunchPrepared before launch_prepared=" + launchPrepared + " compat_enabled=" + compatEnabled + " needs_prepare=" + needsPrepare + " entry=" + describeFile(entryDll) + " game_dll=" + describeFile(gameDll));
-		if (needsPrepare) {
-			prepareLaunchFallback();
-		}
-		forceStageCompatEntryDllIfMissing(publishDir, entryDll);
-		Log.e(TAG, "DIAG_FORCE GodotApp.ensureLaunchPrepared after entry=" + describeFile(entryDll) + " game_dll=" + describeFile(gameDll) + " publish=" + describeFile(publishDir));
-	}
-
-	private void prepareLaunchFallback() {
-		try {
-			new GameLaunchPreparationManager(this).prepareForLaunch();
-			Log.e(TAG, "DIAG_FORCE Launch preparation complete via Activity pre-super fallback.");
-		} catch (Exception exception) {
-			Log.e(TAG, "DIAG_FORCE Failed to prepare launch before Godot startup.", exception);
-			throw new IllegalStateException("Cannot start Godot before launch preparation succeeds.", exception);
-		}
-	}
-
-	private void forceStageCompatEntryDllIfMissing(File publishDir, File entryDll) {
-		CompatPackManager compatPackManager = new CompatPackManager(this);
-		if (!compatPackManager.isCompatPackEnabled()) {
-			File overlay = new File(getFilesDir(), "port_compat.pck");
-			deleteFileQuietly(entryDll);
-			deleteFileQuietly(overlay);
-			Log.e(TAG, "DIAG_FORCE forceStageCompatEntryDll skipped_because_disabled dest=" + describeFile(entryDll) + " overlay=" + describeFile(overlay));
-			return;
-		}
-		if (entryDll != null && entryDll.isFile()) {
-			return;
-		}
-		try {
-			ensureDirectory(publishDir);
-			File selected = compatPackManager.getSelectedCompatDll();
-			if (selected != null && selected.isFile()) {
-				copyFile(selected, entryDll);
-				Log.e(TAG, "DIAG_FORCE forceStageCompatEntryDll selected_pack source=" + describeFile(selected) + " dest=" + describeFile(entryDll));
-				return;
-			}
-			String requestedPackId = compatPackManager.getSelectedPackIdIgnoringEnabled();
-			if (requestedPackId != null && !requestedPackId.trim().isEmpty()) {
-				deleteFileQuietly(entryDll);
-				Log.e(TAG, "DIAG_FORCE forceStageCompatEntryDll refused_asset_fallback requested_pack=" + requestedPackId + " dest=" + describeFile(entryDll));
-				return;
-			}
-			try (InputStream inputStream = getAssets().open("dotnet_bcl/STS2Mobile.dll")) {
-				copyStreamToFile(inputStream, entryDll);
-				Log.e(TAG, "DIAG_FORCE forceStageCompatEntryDll asset_fallback dest=" + describeFile(entryDll));
-			}
-		} catch (Exception exception) {
-			Log.e(TAG, "DIAG_FORCE forceStageCompatEntryDll failed dest=" + describeFile(entryDll), exception);
-		}
-	}
-
-	private void deleteFileQuietly(File file) {
-		if (file == null || !file.exists()) {
-			return;
-		}
-		if (!file.delete() && file.exists()) {
-			Log.w(TAG, "Unable to delete file: " + file.getAbsolutePath());
-		}
-	}
-
 	private String extractBootstrapPck() {
 		File dest = new File(getFilesDir(), "bootstrap.pck");
 		if (dest.isFile()) {
@@ -665,26 +660,6 @@ public class GodotApp extends GodotActivity {
 		}
 	}
 
-	private void copyFile(File src, File dest) throws IOException {
-		try (InputStream inputStream = new FileInputStream(src)) {
-			copyStreamToFile(inputStream, dest);
-		}
-	}
-
-	private void copyStreamToFile(InputStream inputStream, File dest) throws IOException {
-		File parent = dest.getParentFile();
-		if (parent != null) {
-			ensureDirectory(parent);
-		}
-		try (OutputStream outputStream = new FileOutputStream(dest)) {
-			byte[] buffer = new byte[8192];
-			int read;
-			while ((read = inputStream.read(buffer)) != -1) {
-				outputStream.write(buffer, 0, read);
-			}
-		}
-	}
-
 	private void ensureDirectory(File directory) throws IOException {
 		if (directory.isDirectory()) {
 			return;
@@ -703,6 +678,17 @@ public class GodotApp extends GodotActivity {
 		return intent;
 	}
 
+	static Intent copyRetryArguments(Intent source, Intent target) {
+		if (source.getBooleanExtra(getEXTRA_NEW_LAUNCH(), false)) {
+			target.putExtra(getEXTRA_NEW_LAUNCH(), true);
+		}
+		String[] args = source.getStringArrayExtra(getEXTRA_COMMAND_LINE_PARAMS());
+		if (args != null) target.putExtra(getEXTRA_COMMAND_LINE_PARAMS(), args);
+		// A wait can span a profile/compatibility change. Do not forward the handoff,
+		// task/grant flags, data or arbitrary extras from the exported component.
+		return target;
+	}
+
 	private void requestDisplayRefreshRate(String reason) {
 		String mode = new ExtraSettingsRepository(this).getDisplayRefreshRateModeForLaunch();
 		HighRefreshRateController.RefreshRateMode requestMode = switch (mode) {
@@ -716,6 +702,7 @@ public class GodotApp extends GodotActivity {
 	@Override
 	public void onResume() {
 		super.onResume();
+		if (redirectingBeforeEngine) return;
 		currentInstance = this;
 		currentResumed = true;
 		currentWindowFocused = hasWindowFocus();
@@ -731,16 +718,27 @@ public class GodotApp extends GodotActivity {
 		if (floatingMouseInputController != null) {
 			floatingMouseInputController.onResume();
 		}
+		if (builtinKeyboardController == null) {
+			builtinKeyboardController = new BuiltinKeyboardController(this);
+		}
+		builtinKeyboardController.onResume();
 	}
 
 	@Override
 	public void onPause() {
+		if (redirectingBeforeEngine) {
+			super.onPause();
+			return;
+		}
 		disableOrientationEventListener();
 		currentResumed = false;
 		currentWindowFocused = false;
 		highRefreshRateController.onPaused(this);
 		if (floatingMouseInputController != null) {
 			floatingMouseInputController.onPause();
+		}
+		if (builtinKeyboardController != null) {
+			builtinKeyboardController.onPause();
 		}
 		super.onPause();
 	}
@@ -750,6 +748,9 @@ public class GodotApp extends GodotActivity {
 		// The in-game drawer is transient UI. Match Android's expected Back behavior
 		// without swallowing Back once the drawer itself is already closed.
 		if (inGameOverlayController != null && inGameOverlayController.handleBackPressed()) {
+			return;
+		}
+		if (builtinKeyboardController != null && builtinKeyboardController.handleBackPressed()) {
 			return;
 		}
 		super.onBackPressed();
@@ -888,18 +889,70 @@ public class GodotApp extends GodotActivity {
 		return activity.showSoftKeyboardForGame();
 	}
 
-	private boolean showSoftKeyboardForGame() {
+	/**
+	 * On-screen keyboard entry shared by the volume-up shortcut and the in-game
+	 * overlay. With the built-in keyboard enabled this opens the full PC keyboard
+	 * (or the system keyboard if the switcher last selected it); otherwise it
+	 * keeps the original Godot soft-keyboard request.
+	 */
+	boolean showSoftKeyboardForGame() {
 		if (!isGameWindowInteractive()) {
 			Log.w("GODOT", "Unable to show soft keyboard because the game window is not interactive.");
 			return false;
 		}
 		runOnUiThread(() -> {
-			if (!isGameWindowInteractive()
-				|| !GodotKeyboardBridge.showSoftKeyboard(getGodot(), getGodotKeyboardRootView())) {
-				Log.w("GODOT", "Godot soft-keyboard request was not accepted.");
+			if (!isGameWindowInteractive()) {
+				return;
+			}
+			boolean accepted = builtinKeyboardController != null
+				? builtinKeyboardController.showKeyboard()
+				: GodotKeyboardBridge.showSoftKeyboard(getGodot(), getGodotKeyboardRootView());
+			if (!accepted) {
+				Log.w("GODOT", "Godot keyboard request was not accepted.");
 			}
 		});
 		return true;
+	}
+
+	/** Godot reuses the host plugins for this activity's engine instance. */
+	@Override
+	public Set<GodotPlugin> getHostPlugins(Godot godot) {
+		if (keyboardHostPlugin == null) {
+			keyboardHostPlugin = new GodotKeyboardHost(godot);
+		}
+		if (inputSourceHostPlugin == null) {
+			inputSourceHostPlugin = new GodotInputSourceHost(godot);
+		}
+		return Set.of(keyboardHostPlugin, inputSourceHostPlugin);
+	}
+
+	/** Host view handed to the keyboard controllers (the decor view tree). */
+	View getKeyboardHostView() {
+		return getGodotKeyboardRootView();
+	}
+
+	/** Called by {@link GodotKeyboardHost} when Godot wants text input. */
+	void onGameKeyboardRequestedFromGodot() {
+		runOnUiThread(() -> {
+			if (!currentResumed || !isGameWindowInteractive()) {
+				return;
+			}
+			if (builtinKeyboardController != null && builtinKeyboardController.showKeyboard()) {
+				Log.i(TAG, "Keyboard opened for Godot text input.");
+			}
+		});
+	}
+
+	/** Called once the Godot main loop exists so deferred IME requests can retry. */
+	void onGodotMainLoopStartedForKeyboard() {
+		if (builtinKeyboardController != null) {
+			builtinKeyboardController.onGodotMainLoopStarted();
+		}
+	}
+
+	/** GodotApp instance used by the keyboard host plugin callbacks. */
+	static GodotApp currentInstance() {
+		return currentInstance;
 	}
 
 	private View getGodotKeyboardRootView() {
@@ -929,7 +982,11 @@ public class GodotApp extends GodotActivity {
 	@Override
 	public void onWindowFocusChanged(boolean hasFocus) {
 		super.onWindowFocusChanged(hasFocus);
+		if (redirectingBeforeEngine) return;
 		currentWindowFocused = hasFocus;
+		if (inputSourceHostPlugin != null) {
+			inputSourceHostPlugin.onWindowFocusChanged(hasFocus);
+		}
 		highRefreshRateController.onWindowFocusChanged(this, getGodot(), hasFocus);
 		if (hasFocus) {
 			requestDisplayRefreshRate("onWindowFocusChanged");
@@ -941,6 +998,12 @@ public class GodotApp extends GodotActivity {
 
 	@Override
 	public void onDestroy() {
+		if (redirectingBeforeEngine) {
+			// No game was started by this Activity. In particular FMOD and the static
+			// interaction state may belong to a different instance.
+			super.onDestroy();
+			return;
+		}
 		if (inGameOverlayController != null) {
 			try {
 				inGameOverlayController.detach();
@@ -978,6 +1041,7 @@ public class GodotApp extends GodotActivity {
 			if (floatingMouseInputController != null) {
 				floatingMouseInputController.onGodotMainLoopStarted();
 			}
+			onGodotMainLoopStartedForKeyboard();
 		});
 	}
 
@@ -1127,7 +1191,6 @@ public class GodotApp extends GodotActivity {
 			Log.i("GODOT", "[AndroidRestart] Restarting GodotApp and exiting process to clear Godot/Mono/NativeDetour state.");
 			Intent intent = new Intent(this, GodotApp.class);
 			intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-			intent.putExtra("launch_prepared", false);
 			startActivity(intent);
 			Runtime.getRuntime().exit(0);
 		} catch (Exception exception) {

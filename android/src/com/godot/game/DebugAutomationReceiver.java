@@ -69,6 +69,7 @@ final class DebugAutomationRunner {
 	});
 
 	private final Context context;
+	private GameLaunchPreparationManager preparation;
 	private final Intent intent;
 	private final String runId;
 	private final File runDir;
@@ -591,7 +592,7 @@ final class DebugAutomationRunner {
 			String displayName = valueOrDefault(normalizedExtra("profile_name", ""), selected.displayName);
 			String saveMode = valueOrDefault(normalizedExtra("save_mode", ""), selected.saveMode);
 			String modsMode = valueOrDefault(normalizedExtra("mods_mode", ""), selected.modsMode);
-			manager.updateProfile(selected.id, selected.payloadId, displayName, saveMode, modsMode, selected.compatPackId, selected.compatTargetId);
+			manager.updateProfile(selected.id, selected.payloadId, displayName, saveMode, modsMode, selected.compatPackId, selected.compatTargetId, null);
 			putEvent("profile_updated", selected.id);
 		}
 		LaunchProfileManager.LaunchProfile updated = manager.getSelectedProfile();
@@ -629,7 +630,7 @@ final class DebugAutomationRunner {
 			CompatPackManager.CompatPack selection = chooseCompatAfterImport(manager, installed);
 			if (selection != null) {
 				String explicitTarget = normalizedExtra("compat_target_id", "");
-				manager.selectPack(selection.packId, explicitTarget.isEmpty() ? selection.targetId : explicitTarget);
+				manager.selectPack(selection.packId, explicitTarget.isEmpty() ? selection.targetId : explicitTarget, LaunchProfileManager.COMPAT_SELECTION_MANUAL);
 				putEvent("compat_selected", selection.selectionLabel());
 			}
 		}
@@ -661,7 +662,7 @@ final class DebugAutomationRunner {
 		if (packId.isEmpty()) {
 			return;
 		}
-		new CompatPackManager(context).selectPack(packId, targetId);
+		new CompatPackManager(context).selectPack(packId, targetId, LaunchProfileManager.COMPAT_SELECTION_MANUAL);
 		JSONObject selected = compatToJson(new CompatPackManager(context).getSelectedPackIgnoringEnabled());
 		details.put("selected_compat", selected);
 		putEvent("compat_selected_explicit", targetId.isEmpty() ? packId : packId + "/" + targetId);
@@ -682,10 +683,12 @@ final class DebugAutomationRunner {
 			File file = resolveAutomationFile(path);
 			putEvent("mod_import_begin", file.getAbsolutePath());
 			String displayName = file.getName();
-			String normalizedName = repository.importDownloadedModFile(file, displayName);
+			ExtraSettingsRepository.PreparedModImport prepared = repository.prepareDownloadedModImport(file, displayName);
+			String normalizedName = repository.commitPreparedModImport(prepared, true, false);
 			JSONObject item = new JSONObject();
 			item.put("source", file.getAbsolutePath());
 			item.put("normalized_name", normalizedName);
+			item.put("file_notice", prepared.getFileNotice());
 			imported.put(item);
 		}
 		repository.saveSetting(settings -> repository.ensureModSettings(settings).put("mods_enabled", true));
@@ -791,8 +794,12 @@ final class DebugAutomationRunner {
 		if (clearItems.contains("mods")) {
 			ExtraSettingsRepository repository = new ExtraSettingsRepository(context);
 			File modsRoot = repository.getModsRootDir();
-			FileBrowserSupport.deleteRecursively(modsRoot);
-			FileBrowserSupport.ensureDirectory(modsRoot);
+			try {
+				FileBrowserSupport.deleteRecursively(modsRoot);
+				FileBrowserSupport.ensureDirectory(modsRoot);
+			} finally {
+				ModManifestCache.invalidatePath(modsRoot);
+			}
 			cleared.put("mods");
 		}
 		if (clearItems.contains("compat")) {
@@ -803,7 +810,12 @@ final class DebugAutomationRunner {
 		if (clearItems.contains("payloads")) {
 			LaunchProfileManager manager = new LaunchProfileManager(context);
 			FileBrowserSupport.deleteRecursively(manager.getPayloadsRootDir());
-			FileBrowserSupport.deleteRecursively(manager.getProfilesRootDir());
+			File profiles = manager.getProfilesRootDir();
+			try {
+				FileBrowserSupport.deleteRecursively(profiles);
+			} finally {
+				ModManifestCache.invalidatePath(profiles);
+			}
 			manager.bootstrapIfNeeded();
 			cleared.put("payloads");
 		}
@@ -849,7 +861,8 @@ final class DebugAutomationRunner {
 
 	private void prepareLaunch(JSONObject details) throws Exception {
 		long started = SystemClock.uptimeMillis();
-		new GameLaunchPreparationManager(context).prepareForLaunch();
+		preparation = new GameLaunchPreparationManager(context);
+		preparation.prepareForLaunch();
 		long elapsed = SystemClock.uptimeMillis() - started;
 		details.put("prepare_elapsed_ms", elapsed);
 		putEvent("prepare", elapsed + "ms");
@@ -858,7 +871,7 @@ final class DebugAutomationRunner {
 	private void startGameActivity(JSONObject details, boolean launchPrepared) throws Exception {
 		Intent gameIntent = new Intent(context, GodotApp.class);
 		gameIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-		gameIntent.putExtra("launch_prepared", launchPrepared);
+		if (launchPrepared && preparation != null) preparation.preparedIntent(gameIntent);
 		context.startActivity(gameIntent);
 		details.put("started_activity", "GodotApp");
 		details.put("launch_prepared", launchPrepared);
@@ -905,6 +918,7 @@ final class DebugAutomationRunner {
 			ExtraSettingsRepository.KEY_PERFORMANCE_OVERLAY_ENABLED,
 			ExtraSettingsRepository.KEY_DISPLAY_REFRESH_RATE_MODE,
 			"preload_enabled",
+			"preload_render_warmup_enabled",
 			"preload_startup_common_enabled",
 			"preload_startup_main_menu_enabled",
 			"preload_menu_hotspots_enabled",
@@ -961,6 +975,7 @@ final class DebugAutomationRunner {
 		json.put("payload_id", profile.payloadId);
 		json.put("compat_pack_id", profile.compatPackId);
 		json.put("compat_target_id", profile.compatTargetId);
+		json.put("compat_selection_source", profile.compatSelectionSource);
 		json.put("save_mode", profile.saveMode);
 		json.put("mods_mode", profile.modsMode);
 		json.put("ready", profile.ready);

@@ -5,7 +5,7 @@
 本仓库把 Slay the Spire 2 Android 侧拆成三层：
 
 1. **Android shell / launcher / 附加设置**：位于 `android/`，负责 UI、导入、版本/兼容包管理、启动 Godot、日志和文件管理。
-2. **原版游戏 payload**：用户本地提供 PC zip，导入到应用私有目录；仓库不包含游戏本体。
+2. **原版游戏 payload**：用户本地提供 PC zip 或 libarchive 支持的常见归档，导入到应用私有目录；仓库不包含游戏本体。
 3. **Android 兼容包**：位于 `port-mod/` submodule。legacy mode 仍可按游戏版本分支编译独立 `STS2Mobile.dll` / `port_compat.pck`；flat matrix mode 从同一 checkout 的 target 配置构建 schema 2 family 包，每个 target variant 拥有自己的 dll/pck。
 4. **通用离线启动层**：位于 `offline-bootstrap/`。它独立于 `port-mod`，不静态引用 `sts2.dll`，构建 `sts2-android-offline-bootstrap.zip` 作为最低优先级 fallback；只有导入 payload 没有任何已安装 full compat 包按 SHA/version 命中时才会被自动推荐。它按运行时 API 形状解析已知 `ModelDb.Init` 合约，未知语义 fail closed；probe v2 只有在真实 two-phase 完成后才标记 `ready`，已知失败的 pack/version/SHA tuple 不再自动匹配。
 
@@ -40,10 +40,12 @@ s2_re/
 ## 3. Android shell 主要组件
 
 - `GameSettingsActivity`：默认 launcher，承载欢迎向导、游戏主页、设置页、版本页、MOD 页，负责启动前检查；桌面图标默认打开附加设置，也可在设置页切换为完成向导后自动直接启动游戏；启动器更新检查可在关于页手动触发，手动无新版本时用 snackbar 提示，手动失败会弹窗显示原因，启动时自动检查无更新或失败仍保持静默日志。手机保持竖屏启动器，平板/大屏允许系统方向并在横屏时使用左侧 Navigation Rail、居中最大宽度内容、首页双栏与设置/关于双列卡片；游戏本体 `GodotApp` 保持横屏，旋转模式可在普通横屏、反向横屏和横屏传感器自动切换之间选择。游戏主页采用 MD3 深色仪表盘：顶部 Steam chip、动态渐变启动卡、未导入空状态、MOD/存档双状态卡和 4 列维护/高级工具快捷入口；MOD 页 Chip 操作组提供创意工坊入口；启动器图标统一通过 bundled Material Symbols Rounded 字体渲染。
+- `ScrollableBottomSheet`：启动配置编辑、缺少兼容包推荐、版本/兼容包详情、设置单选、Steam 云模式、MOD 分组/告警和文件操作共用有界滚动面板。短内容按内容高度显示，长英文/大字体内容随窗口可用高度滚动，底部操作可滚动到达；顶部 48dp 手柄独立固定。正文滚到顶部或底部后继续拖动不会收起或关闭面板，关闭使用顶部手柄下拉/点击、系统返回或允许时点击遮罩；取消、横向及多指手势不会触发手柄关闭。预加载详细面板保留原有首次上滑展开规则。回归：`ModalScrollingTest`。
+- `ExtraSettingsUi.scrollableDialog`：自定义输入/列表对话框将说明与正文放进同一滚动区，标准标题和确认/取消按钮独立；软键盘弹出时重新约束视口，并收紧上下留白。Steam 登录/Guard、WebDAV 连接、Nexus Key/NXM、LAN 兼容 MOD 列表、MOD 分组选择/命名/备注、配置/文件命名、LLM 配置、导入/Steam 进度和检查器输入/结果使用同一规则，不以固定高度子列表挤占长说明和搜索框。内建的消息/选项对话框及已有完整滚动正文保留原有滚动机制。回归覆盖长英文、200% 字号、窗口缩小后的末项和脚本末行光标、搜索保留勾选及配置校验反馈。
 - `FileBrowserActivity` / `LogViewerActivity` / `LogFileViewerActivity`：启动器工具页使用独立 `Theme.Sts2Tools`，统一顶栏、Bottom Sheet、对话框和列表点击的深色 Material 3 样式；选择模式标题为白色。文件页固定在应用私有 `files` 根目录内，用面包屑、剪贴板横幅、名称/时间/大小排序、底部新增/导入抽屉和选择模式底栏承载复制、导入、导出、重命名、删除与文本编辑；关闭选择模式立即取消底栏动画并移除底栏。日志列表多选仅提供分享和导出，右下角“一键打包最新”独立选择修改时间最新的 live `godot.log` 和 `sts2.log`，不打包归档。详情页保留行号、等级筛选、菜单搜索和跳尾；未选择时底栏为复制全部、分享、导出、所在位置，选择时改为复制、分享片段和上下各扩展 20 行。换行约束实际内容宽度，关闭后允许横向滚动；双指连续调整字号为 10–30sp，并保留阅读锚点、筛选、搜索和行范围。创意工坊页面不随工具页改造变更。
-- 日志列表扫描在后台使用无排序迭代遍历，优先已知日志目录但不排除任意其他目录中的 `.log`，以及 `logs/` / `sentry/reports/` 内的无扩展名文件；首条结果立即发布，后续按批次/时间输出，UI 最多每 150ms 合并刷新一次。未发现条目时在内容区居中显示圆形加载动画和扫描文字，有条目后改为底部居中，状态持续到完整遍历结束。扫描中可搜索、按来源过滤或打开已发现日志，多选与“一键打包最新”待扫描完成后可用；最新 live 文件选择也在后台完成。页面销毁时取消扫描和待投递批次，旧结果不能污染新页面。
+- 日志列表扫描在后台使用无排序迭代遍历，优先已知日志目录但不排除任意其他目录中的 `.log`，以及 `logs/` / `sentry/reports/` 内的无扩展名文件；首条结果立即发布，后续按批次/时间输出，UI 最多每 150ms 合并刷新一次。未发现条目时在内容区居中显示圆形加载动画和扫描文字，发现任意条目后隐藏居中加载态并紧贴顶栏（ActionBar）下方显示 4dp 横向不确定进度条；即使搜索或来源筛选没有可见结果也保持顶栏进度条，扫描完成或失败时隐藏所有加载指示器。扫描中可搜索、按来源过滤或打开已发现日志，多选与“一键打包最新”待扫描完成后可用；最新 live 文件选择也在后台完成。页面销毁时取消扫描和待投递批次，旧结果不能污染新页面。
 - `llm/`：通用 OpenAI-compatible Chat Completions 连接、加密配置、可取消 HTTP 与内存多轮工具会话，不依赖日志页面或 Steam 账号。
-- `loganalysis/`：独立 `LogAnalysisActivity` 与只读 `LogTools`；日志详情仅打开入口，不持有分析流程。文件发现复用 `RuntimeLogFiles`。
+- `loganalysis/`：独立 `LogAnalysisActivity` 与只读 `LogTools`，日志列表、详情都可打开。文件发现复用列表的 `LogFileScanner`，不使用打包分享的 latest-only 规则。
 - `SteamAccountActivity`：Steam 中心，负责展示 Steam 登录/Guard/refresh token 状态、SteamPipe 下载 STS2 payload，以及当前 launch profile account root 的 Steam Cloud 手动/自动同步。游戏本体下载可选择 1 / 2 / 4 个 chunk worker，默认 2；该设置只改变有界下载 worker 数，不改变单 writer 落盘和完整性校验。credential auth 的网络生命周期不再由 Activity 持有：Activity 只绑定并观察认证服务，切到 Steam App 时触发的 `onStop()` 只解绑，不取消事务。
 - `Sts2SteamCloudClient`：Steam Cloud 的 CM 端点构造保留独立 host/port，支持 IPv4 与 IPv6/NAT64；不得将 IP 拼成字符串后交给 JavaSteam 1.6.0 的 `createWebSocketServer(String)`，该方法会把 `64:ff9b:...` 的 `ff9b` 误当端口并抛 `NumberFormatException`。最后成功端点继续以 `[IPv6]:port` 或 `IPv4:port` 保存，读取时用 URI 解析 authority 后调用 `createServer(host, port, WEB_SOCKET)`，兼容无显式端口的默认端点（443）。服务器列表、最后成功缓存、默认端点的选择顺序及存档上传/冲突策略不变；回归入口为 `SteamCloudEndpointTest`。
 - `Sts2SteamPayloadDownloader`：下载页“自定义”卡片展开后支持分支名或指定 Manifest；Manifest 模式可读取 Steam 可见分支的当前 Windows x64 depot `2868841` 清单，也可手动输入无符号 64 位 ManifestID。列表不是历史目录，查询失败仍可手动输入。精确模式不查询最新版来替换目标、不用其他清单补齐缺失文件，继续复用 prepared manifest、稳定任务目录与 payload 安装流程。来源记录的 `selection_mode` 为 `branch` / `manifest`，`request_branch` 仅表示授权请求分支；手动输入时 `source.steam.branch` 留空，防止 Workshop 把请求参数误当内容归属，按原逻辑回落到兼容包 target 分支或询问用户。
@@ -53,9 +55,10 @@ s2_re/
 - `WebDavCloudActivity`：WebDAV 云存档中心，负责 WebDAV URL/用户名/密码/远端槽位配置、连接测试，以及当前 launch profile account root 的 WebDAV 手动/自动同步。
 - `LocalSaveSnapshotManager`：本地存档快照管理，启动前和干净退出后自动创建当前 launch profile account root 的 zip 快照，默认保留最近 5 个；设置页“存档”分区可手动创建和恢复。
 - `GodotApp`：真正的 Godot Activity，拼接 Godot 命令行，加载 imported PCK 或 bootstrap PCK，暴露 Java bridge 给 C#；干净退出回设置时写入云存档/本地快照自动处理 marker。Java 不再把 `fullscreen_render_size` 追加为 Godot `--resolution`；动态渲染分辨率由 compat 在根 renderer viewport 内处理。窗口焦点变化只更新 Java 侧生命周期状态，不再直接调用 `GodotLib.focusin/focusout`，避免与 Godot Activity 自身 pause/resume 焦点派发重复。附加设置启用“音量上键打开软键盘”后，音量上键与应用内快捷面板统一通过 `GodotKeyboardBridge` 复用 Godot runtime 已创建的透明 `GodotEditText` / `GodotIO.showKeyboard()` 输入代理，不再把 IME 请求发给没有 `InputConnection` 的渲染 `SurfaceView` 或 DecorView；代理会保留当前文本、光标/选区和键盘类型，并把软键盘实际发送的 F1–F12 `KeyEvent` 交给 Godot `GodotInputHandler`，普通文本仍由 Godot 自带 `GodotTextInputWrapper` 转换为游戏输入事件。
-- `PayloadManager`：导入 PC zip 或 SteamPipe 下载目录、校验必需文件、patch 私有 PCK copy、写 `.payload_manifest.json` 并安装到 payload store。
-- `LaunchProfileManager`：维护 payload store 与 launch profile，支持同一游戏本体多套全局/隔离存档和 MOD 配置，profile 保存 `compat_pack_id`，schema 2 family 包还保存 `compat_target_id`；从旧 schema 1 bundled 包升级到 flat matrix 内置包时会迁移旧 `sts2-android-compat-v0.*` 选择到 `sts2-android-compat` family target；切换时不复制 PCK。
+- `PayloadManager`：导入 PC zip/常见归档或 SteamPipe 下载目录、校验必需文件、patch 私有 PCK copy、写 `.payload_manifest.json` 并安装到 payload store。
+- `LaunchProfileManager`：维护 payload store 与 launch profile，支持同一游戏本体多套全局/隔离存档和 MOD 配置，profile 保存 `compat_pack_id`、schema 2 family 的 `compat_target_id`，以及 `compat_selection_source=auto/manual/unknown`。仅明确自动选择的 offline 绑定可在出现匹配 full target 时升级，手动选择、旧配置来源不明及已有 full 绑定不重选；详见 [Payload 导入与版本匹配](../runtime/compat-pack-loading-flow.md#4-payload-导入与版本匹配)。旧 schema 1 bundled 包仍按既有规则迁移到 flat family target；切换时不复制 PCK。
 - `GameBodyVersionManager`：legacy facade，版本选择委托给 `LaunchProfileManager`。
+- `ModInstallStore`：Android shell 的 MOD 安装归属与文件事务层，不参与 C# MOD 加载。按实际 MOD 根目录将文件路径、长度/SHA-256、manifest 身份/版本和共享归属持久保存在 `<files>/launcher/mod-installs/<scope_sha256>/`；全局与各隔离 profile 分开。完整更新清理未修改的独占旧文件，补丁导入保留缺失文件，历史无记录安装只清理已知主文件。未知/生成文件不纳管；更新保留修改过的旧文件，卸载先备份到记录目录的 `preserved/<uuid>/`。本地/Nexus 与 Workshop 复用写前日志和独占锁，Workshop 仍整 item 替换。进程中断后恢复文件与安装记录，损坏日志或不安全路径阻止继续启动；不改游戏 DLL、MOD 布局、启用状态与展示分组。用户规则见 [MOD 安装记录与安全更新](../modding/mod-and-compat-notes.md#31-安装记录完整更新与卸载)。
 - `CompatPackManager`：安装/选择/删除兼容包，从 APK assets 安装内置包；支持 schema 1 单目标包、schema 2 family 包和受限的 schema 2 offline bootstrap 包，并按 payload `sts2_dll_sha256` / version 匹配具体 target variant。`sts2_dll_sha256` 同时兼容单字符串和数组，同一 API-compatible variant 可记录多个原版 DLL SHA，精确匹配会检查全部元素；版本页和 ADB 状态会展示完整 SHA 列表并保留 legacy 主 SHA 字段。同等精确命中时优先推荐 schema 2 family 包；offline bootstrap wildcard 只在没有任何 full compat 包命中时作为最低优先级 fallback。当前 profile 未选择包、包已删除或 schema 2 target 缺失时，启动页 Bottom Sheet 会先在内置/已安装 full targets 中推荐，再按上述规则尝试 offline fallback；只有用户点击使用推荐才写回 profile，另一个入口直接打开兼容包管理。schema 2 解析要求 `compat_target_id` 真实存在，不得回落到 family 第一个 target。它读取 probe v2 并按 pack id、target、compat version、source zip SHA、payload version 与 DLL SHA 校验状态：终态失败不再参与自动推荐，手动选择时显示失败详情并允许诊断重试。安装 bundled 包后触发旧 bundled 选择到 flat family target 的迁移。
 - `GameLaunchPreparationManager`：启动前准备 Mono publish 目录、兼容包 dll、overlay pck、游戏 assemblies、纹理缓存。
 - `HighRefreshRateController`：每个 `GodotApp` Activity 自持有的 Android 显示刷新率请求器，由当前 profile 的 `android_display_refresh_rate_mode` 选择 `high`（默认最高兼容刷新率）、`60hz`（同尺寸 60Hz，容许 59.94Hz）或 `system`（清空 Window 偏好并撤销 Surface vote）。旧 `android_high_refresh_rate_enabled` 仅用于迁移，true/false 分别变为 high/system；新字段优先，迁移后移除旧字段。没有暴露兼容 60Hz 目标时撤销既有请求并交回系统，不选 50/90/120Hz，也不改变游戏 FPS 上限或 VSync。启动、恢复、焦点与主循环请求以 generation 合并；实际 apply 必须满足 resumed、有焦点、render `SurfaceView` attached 与有效 Surface。唯一 `SurfaceHolder.Callback` 维护 surface epoch，以 100/500/1500ms 有限重试等待 Surface；失焦、pause、destroy、Surface 销毁或模式切换使旧延迟任务失效。Android 12+ 对同一 Surface 的未变模式只投票一次，切换模式允许更新/撤销 vote；有精确 mode 时设置 mode ID，否则清空 ID 并使用 refresh-rate-only。延迟观测实际 mode/Hz，mode 不符不得报告 verified。不使用 `SurfaceControl`，不改 Surface/viewport 尺寸。启动器“系统”与游戏内 Android 设置均提供三挡单选。
@@ -66,16 +69,16 @@ s2_re/
 
 ### 3.1 日志分析模块
 
-日志详情右上角菜单选择“LLM 分析”，在分析页配置 Base URL、API Key、Model ID 与可选 Thinking Effort。Base URL 可填写服务根地址、带 `/v1` 的地址或完整 `/chat/completions` endpoint；自定义前缀按输入保留。Thinking Effort 原样发送为 `reasoning_effort`，留空时不发送。服务必须支持标准 Chat Completions `tools` / `tool_calls`，不支持时显示失败，不自动改为上传全文或静默去掉参数。
+在日志列表右上角打开“日志助手”，或在某个文件的详情菜单选择“LLM 分析”。配置支持 Chat Completions 工具调用的服务后直接提问，不必勾选文件。Base URL 支持服务根地址、带 `/v1` 的基址或完整 `/chat/completions`；可选 Thinking Effort 原样发送为 `reasoning_effort`。
 
-- 默认只授权当前文件；文件按钮可勾选最新关联的 `godot.log` / `sts2.log`，最多三个文件。首次提问前展示目标服务与授权列表并要求明确同意。建议使用可信 HTTPS 服务；问题、文件名和工具按需返回的片段仍可能包含隐私数据。
+- 从居中引导页点示例或输入问题即可开始。提供方会收到问题及按需检索的文件信息和日志片段，因此应使用可信服务。助手不能写文件、执行命令或读取日志范围以外的文件；打开页面本身不会传输日志。
 - `LlmSettings` 使用 `EncryptedSharedPreferences` 保存配置，不明文回退、不清除读取失败的既有配置；密钥不进入 Intent、日志或模型消息。问题、回答与工具会话只在内存中持有，页面销毁结束会话。
-- 首轮只包含用户问题、文件名、大小与行数等元数据，不带日志正文。`LogTools` 把授权文件映射为 `log_1` 等 ID，模型只能请求 `read_lines(file_id,start_line,end_line)` 或 `search_logs(file_id,keyword,start_line?,limit?)`；不能指定路径、执行命令或访问未授权文件。
-- 行段采用原文件从 1 开始的闭区间；关键词为大小写敏感的单行字面字符串，不是正则。每次最多返回 60 行、12,000 个转义后文本字符，每行保留前 1,200 字符；搜索最多 20 处，提供邻近上下文、`next_line` 和截断标记。日志大小或修改时间变化时拒绝继续读取，需重新开始会话。
-- `ChatSession` 通过通用 `Transport` / `Tools` 接口复用，不依赖日志文件或 Android 页面；保留工具 ID 关联，支持多轮探索和后续追问。每个问题最多 24 轮、每轮最多 8 个工具，总上下文最多 256 Ki 字符；到达轮数边界明确提示尚未完成，取消/异常回滚本轮不完整历史。
-- HTTP、日志扫描与加密配置读写在后台执行。停止、配置/授权列表变更和页面销毁会取消请求并使迟到 UI 回调失效。HTTP 不跟随重定向，也不使用 Steam 凭证或 Workshop 兼容代理。
+- `search_logs({})` 实时列出日志元数据：当前打开的文件优先，其余按修改时间由新到旧。用 `query` 匹配相对路径或文件名（不分大小写），用 `next_offset` 翻页；包括当前及历史启动配置的日志、轮转文件与崩溃报告。列目录不扫描正文或统计行数。
+- `search_logs({file_id, keyword, start_line?, limit?})` 类似 `grep -Fn`，从指定行按大小写敏感的单行字面词定位。`read_lines({file_id, start_line?, end_line?})` 按原文件 1-based 闭区间读取；`file_id` 是带存储根的相对 ID（如 `internal/logs/sts2.log`）。每次重新打开文件；追加、截短和轮转不使会话失效，文件被移走时可再查目录。单次只返回一页，用 `next_line` 继续；长行片段标注起始列与截断情况。
+- `ChatSession` 关联标准 `tool_call_id` 并保留追问历史。`OpenAiClient` 发送 `stream: true`，按 SSE 增量消费文本和工具参数；仍能接收服务直接返回的完整 JSON 消息。助手使用 Markwon 渲染 Markdown，等待工具、生成中、错误和停止都在对话内显示。
+- HTTP、日志扫描与加密配置读写在后台执行。停止、打开新对话、保存新配置或离开都会取消当前请求；旧回调不会写入新回答，失败或中断的提问不会污染后续请求。HTTP 不跟随重定向，不复用 Steam 凭证或 Workshop 代理。
 
-边界回归：`tools/android/gradle-with-s2-env.sh testMonoReleaseUnitTest --tests com.godot.game.loganalysis.LogToolsTest --tests com.godot.game.llm.OpenAiSessionTest --tests com.godot.game.llm.ChatSessionTest`。这些回归覆盖只读文件授权、行段/搜索分页、标准多轮协议、隐私首轮与 HTTP 取消，不代表真实模型的分析质量或商业游戏崩溃已经实测。
+回归：`tools/android/gradle-with-s2-env.sh testMonoReleaseUnitTest --tests com.godot.game.loganalysis.LogToolsTest --tests com.godot.game.llm.OpenAiSessionTest --tests com.godot.game.llm.ChatSessionTest`。覆盖活跃日志、轮转、目录范围、分页以及流式工具调用、取消和追问；使用合成日志和本地 HTTP 服务，不评估真实模型的诊断质量。
 
 ## 4. 版本矩阵
 
@@ -88,11 +91,22 @@ s2_re/
 | 正式/稳定 | `v0.108.0` | `.env` 的 `STS2_ORIGINAL_V1080_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1080_ROOT` | — | `original-v0.108.0` | `v0.108.0` | — |
 | Beta（旧测试） | `v0.109.0` / `v0.109.1` | `.env` 的 `STS2_ORIGINAL_V1090_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1090_ROOT`（历史名，指向最新 v0.109.1） | — | `original-v0.109.0` | `v0.109.0`（稳定 id，显示 v0.109.x） | — |
 | Beta 旧测试 | `v0.110.0` / `v0.110.1` | `.env` 的 `STS2_ORIGINAL_V1100_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1100_ROOT`（历史变量名，指向 v0.110.1） | — | `original-v0.110.0` | `v0.110.0`（显示 v0.110.x） | — |
-| Beta 当前测试 | `v0.111.0` | `.env` 的 `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT` | — | `original-v0.111.0` | `v0.111.0` | — |
+| Beta 旧测试 | `v0.111.0` | `.env` 的 `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT` | — | `original-v0.111.0` | `v0.111.0` | — |
+| 正式/稳定（当前） | `v0.111.1` | `.env` 的 `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT`（复用现有 v0.111.0 引用） | — | `original-v0.111.0` | `v0.111.1` | — |
+| Beta 旧测试 | `v0.113.0` / `v0.113.1` | `.env` 的 `STS2_ORIGINAL_V1130_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1130_ROOT`（历史名，指向 v0.113.1） | — | `original-v0.113.0` | `v0.113.0`（稳定 id，显示 v0.113.x） | — |
+| Beta 当前测试 | `v0.114.0` | `.env` 的 `STS2_ORIGINAL_V1140_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1140_ROOT` | — | `original-v0.114.0` | `v0.114.0` | — |
 
 v0.109.1 与 v0.109.0 的托管 API/方法 IL 相同，资源变化仅为繁体中文本地化，因此共用同一个 variant；保留 target id 与 ReferenceFlavor 历史名称可避免已有 launch profile 失效。v0.110.0 修改了输入、联机版本信息、存档与部分玩法 API，因此使用独立 target；v0.110.1 的 compat 源码 IL 与 v0.110.0 等价，因此复用 `v0.110.0` target id 并显示为 v0.110.x。v0.111.0 再次使用独立 target：它把版本、ModelDb hash 与 MOD 校验移到 transport-level handshake，并要求构造 host/client service 时提供 `PeerVersionInfo`；其原版 DLL SHA-256 为 `0861bfa1df347538d932f22d580e75420f08082792eb914e53b4882764acdbe9`。
 
-`port-mod` 默认跟踪 `main`。内置 full 兼容包默认使用 flat matrix 模式：`stage-bundled-compat-packs.sh` 读取 `port-mod/targets/active/*/target.json`，从同一 checkout 构建并复制一个 `sts2-android-compat.zip` schema 2 family 包到 `android/assets/compat_packs/`。APK 打包默认调用 `stage-bundled-compat-artifacts.sh`，会同时 stage `offline-bootstrap/` 生成的 `sts2-android-offline-bootstrap.zip`。legacy 内置兼容包列表仍由 `tools/android/bundled-compat-packs.json` 控制，仅在 `COMPAT_PACK_BUILD_MODE=legacy` 时为每个分支构建 schema 1 zip。升级到 flat matrix APK 后，启动器会将旧 bundled schema 1 pack id（如 `sts2-android-compat-v0.103.x`、`sts2-android-compat-v0.106.1-beta`、`sts2-android-compat-v0.107.0-beta`）迁移为 `sts2-android-compat` + 对应 target id。所有 zip 都是构建产物，随本地 APK 打包但不再由 git 跟踪。compile gate 引用目录由 `.env` 解析后通过 `CompatReferenceDir` 传给 MSBuild，不依赖提交到仓库的个人 symlink。
+官方内置 full family `v0.8.0` 与当前本地 matrix 都有 11 个 target。v0.111.1 stable / `public` 和 v0.111.0 beta / `public-beta` 仍是独立记录，共用 `original-v0.111.0`、现有 V1110 引用、`STS2_TARGET_1110`，无 V1111 变量。两版 API、运行时 IL 与依赖等价，但各有原版 DLL SHA、release 身份及 PCK；归档导入未记录 Steam 分支时，Workshop `auto` 仍分别回落到 `public` / `public-beta`。共享实现不保证 MOD 或跨版本 LAN 兼容。
+
+v0.113.x 使用独立于 v0.111.0 的共享 target（稳定 id `v0.113.0`、`STS2_TARGET_1130`）：v0.113.0 新增 Blitz/Dread 模式与独立自定义标记，改变商店购买入口、宝箱 holder 布局与 atlas-aware blur；v0.113.1 虽修改玩法、存档及 tooltip 对齐 API，但兼容层使用的合约与所有 scene/material/shader 条目不变，因此两版共用 variant，不改运行时补丁。两版 DLL SHA-256 分别为 `a6cc282c52b96ad2e01d5692b1144b33aa8e3ba4e969582f648ecb13b2f751d7` / `62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`。编译引用使用 v0.113.1，保留历史 V1130 变量/flavor 和既有 profile；LAN 始终使用各自 payload 的原版握手与消息表，共享 target 不代表两版可互联或普通 MOD API 完全相同。
+
+v0.114.0 使用同一 family 包中的独立 target、DLL SHA 与 `original-v0.114.0` 原版引用。它复用 `STS2_TARGET_1130` 的 Android patch 路径，但不合并到 `v0.113.x`：原版热键 API、宝箱投票消息及 PCK 均有变化，继续由实际 payload 实现。
+
+`port-mod` 默认跟踪 `main`。APK 打包统一调用 `stage-bundled-compat-artifacts.sh`，默认验签并原样内置 [`bundled-compat-release.json`](../../tools/android/bundled-compat-release.json) 固定的官方 schema 2 ZIP，另 stage `offline-bootstrap/` 生成的 `sts2-android-offline-bootstrap.zip`。本地调试用 `COMPAT_PACK_BUILD_MODE=matrix`，从当前 checkout 的 `port-mod/targets/active/*/target.json` 编译 full family；compile gate 引用目录由 `.env` 解析后以 `CompatReferenceDir` 传给 MSBuild，不需要提交个人 symlink。legacy 内置兼容包列表仍由 `tools/android/bundled-compat-packs.json` 控制，仅在 `COMPAT_PACK_BUILD_MODE=legacy` 时为各分支构建 schema 1 zip。
+
+升级到有 schema 2 family 的 APK 后，启动器会将旧 bundled schema 1 pack id（如 `sts2-android-compat-v0.103.x`、`sts2-android-compat-v0.106.1-beta`、`sts2-android-compat-v0.107.0-beta`）迁移为 `sts2-android-compat` + 对应 target id。所有 ZIP 都是 gitignored 的本地产物。打包与发布详见[构建文档 §6](../build/building-and-packaging.md#6-构建内置兼容包)。
 
 ## 5. APK assets 与私有运行时目录
 
@@ -118,7 +132,7 @@ android/steam-content/                        # SteamPipe depot manifest/chunk �
 ```text
 <files>/payloads/<payload_id>/game/         # 不可变导入游戏本体，切换版本不复制 PCK
 <files>/payloads/<payload_id>/game/.payload_manifest.json # payload 身份与 patch 记录
-<files>/instances/<profile_id>/instance.json # 启动配置：绑定 payload/compat/save/mod 模式，schema 2 可含 compat_target_id
+<files>/instances/<profile_id>/instance.json # 绑定 payload/compat/save/mod，含可选 compat_target_id 与 compat_selection_source
 <files>/instances/<profile_id>/default/1/settings.save # 隔离存档/设置模式使用
 <files>/instances/<profile_id>/mods/        # 隔离 MOD 模式使用
 <files>/instances/<profile_id>/logs/        # 当前配置日志：godot.log / android-launch.log
@@ -153,7 +167,7 @@ Steam 认证状态另存于 Android 加密偏好 `sts2_steam_auth`，不作为�
 
 - 导入 PC zip 或 SteamPipe 下载完成后，payload 安装到 `<files>/payloads/<payload_id>/game/`，`payload_id` 由版本、commit 与 payload hash 派生；同一 payload 不再复制到固定 active 目录。Steam 来源会在 `.payload_manifest.json` 的 `source.kind=steam_depot` 与 `source.steam.*` 中记录 app/depot/manifest/branch、`concurrent_chunks` 等诊断信息。Steam 本体任务目录由 branch、已选 app/depot/manifest 与下载布局版本生成稳定 fingerprint；未完成文件保存在同目录的 `*.steam.part`，重试时逐 chunk 校验后只补缺失内容，完整文件也会先校验再复用。成功导入前所有 part 文件都会完成校验并原子改为正式文件名；旧 `staging-*` / `failed-*` 会清理，其他 fingerprint 任务超过 7 天才清理。
 - 版本页以 Material 3 分段页呈现三类对象：`启动配置`、`游戏本体`、`兼容包`。列表项点击后从底部抽屉查看路径、版本、文件统计等详情；兼容包页只负责安装/导入/删除，具体使用哪个兼容包只能在创建或编辑启动配置时选择。schema 2 family 兼容包在兼容包页按 `pack_id` 分组显示，组标题展示兼容层版本和目标数量，组内子项展示各 target 的名称、支持游戏版本与通道；折叠只影响界面显示，不改变匹配或启动配置。
-- 版本页维护 `<files>/instances/<profile_id>/instance.json` 启动配置。一个 profile 绑定一个 payload、一个可选 compat pack，并分别记录 save/settings 与 MOD 使用 `global` 还是 `isolated`。schema 2 family 包会额外记录 `compat_target_id`，因此未来停止内置某个旧 target 时，可以只移出该 target 配置，不影响其他 target；旧 bundled schema 1 选择会在新版内置 family 包安装后自动改写为 family pack + target。
+- 版本页维护 `<files>/instances/<profile_id>/instance.json` 启动配置。一个 profile 绑定一个 payload、一个可选 compat pack，并分别记录 save/settings 与 MOD 使用 `global` 还是 `isolated`。schema 2 family 包会额外记录 `compat_target_id`，因此未来停止内置某个旧 target 时，可以只移出该 target 配置，不影响其他 target；`compat_selection_source` 区分自动推荐、手动选择与旧配置未知来源，自动 offline 绑定才能升级到后续命中的 full target。旧 bundled schema 1 选择仍在新版内置 family 包安装后自动改写为 family pack + target。
 - 切换游戏版本/配置只更新 `<files>/launcher/selected_instance.json` 与 SharedPreferences，不复制 `SlayTheSpire2.pck` 或解压目录；删除游戏本体或兼容包不会删除启动配置，配置会保留缺失引用并在启动前提示。
 - 同一个 payload 可以创建多个 profile：例如同一 beta 本体分别使用全局 MOD、独立 MOD、独立存档等。
 - Java 侧 `GodotApp` / `GameLaunchPreparationManager` 根据当前 profile 动态解析 PCK、assembly、settings、mods 与 logs 路径，并写入 `selected_instance.json`；C# 兼容层 `AppPaths` 从 Mono publish 目录或 Android 进程包名推导 `<files>` 后读取该 JSON（避免兼容层早期初始化时调用 Godot API/Java bridge），并由 `SavePathPatches` 将原版 `UserDataPathProvider` 重定向到当前 profile 的 account root。

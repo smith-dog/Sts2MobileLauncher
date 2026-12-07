@@ -30,12 +30,16 @@
 
 本项目是一个实验性的、非官方的《杀戮尖塔2》Android 移植与启动器框架。它**不包含**任何游戏本体文件，而是提供了一个 Android 运行外壳，让玩家能在手机上导入并运行自己合法拥有的 PC 版游戏文件，同时支持 MOD 加载、Steam 创意工坊公开浏览/下载记录（未登录时可匿名浏览公开条目，并默认启用兼容访问路径以绕过部分网络下 Steam Community 直连超时）、本地存档快照、Steam Cloud/WebDAV 云存档同步，以及关于页的启动器更新检查。
 
+启动器跟随 Android 系统语言。台湾、香港、澳门的繁中用户共用一套繁体中文界面，无需手动切换；这不会改变导入游戏的语言。
+
 **应用核心架构分为三层：**
 1. **Android 启动器外壳 (`android/`)：** 负责游戏数据的导入、Steam 账号登录与本体下载、Steam 创意工坊公开浏览/下载记录（含默认开启的兼容访问路径）、Steam 云存档同步、本地文件/MOD 管理，并在准备就绪后拉起 Godot 游戏进程。
 2. **Android 兼容包 (`port-mod/` 子模块)：** 作为底层 Hook（基于 Harmony），在游戏启动的最早期加载，用于拦截并修复 PC 版在 Android 上的各种水土不服（如输入适配、路径重定向、PC 专有 Shader 替换、MOD 加载器桥接等）。
 3. **游戏本体 (用户提供)：** 由用户通过导入 PC 版 `SlayTheSpire2.zip` 或在应用内登录 Steam 账号通过 SteamPipe 接口合法下载。
 
 Steam Cloud 与 WebDAV 会分别同步普通存档（`profile1–3/saves`）和 MOD 存档（`modded/profile1–3/saves`），以及各自的 `profile.save` 档位选择文件，不自动合并。PC 即使只装纯 UI／快速重开 MOD，也可能使用 MOD 存档目录。手机不使用 MOD 时，先备份两套存档，再视情况显式使用 **附加设置 → MOD存档转移 → MOD存档 → 普通存档**；此操作会覆盖目标档位，不能转换含 MOD 专属内容的存档。详见[存档路径映射](doc/plan/steam/steam-login-download-cloud-plan.md#102-本地路径映射)。
+
+在**查看日志 → 右上角日志助手**配置支持工具调用的 OpenAI 兼容服务，就可以直接问“上次启动游戏崩溃是什么原因？”。助手会从当前及历史日志中查找文件、搜索关键词、按行读取证据，不用选文件或等待日志停止写入。回复以 Markdown 流式显示，可随时停止、追问。问题和查到的片段会发送给所配置的服务；[使用说明](doc/architecture/project-structure.md#31-日志分析模块)。
 
 自定义超过四人的联机人数仍属实验功能。full 兼容包现在会按实际数量动态创建宝箱遗物槽和休息点角色槽，并为第五位玩家提供安全默认焦点、分散宝箱奖励/剪刀石头布手势；这修复了五人宝箱在剪刀石头布后卡住的问题。其他原版界面仍可能存在四人假设，因此可配置容量不代表所有人数都已经过完整流程认证。
 在 Android 上，full 兼容包会补回 PC 本体场景中缺失的联机表情按钮。进入多人大厅后（包括角色选择/准备界面和显示中的等待面板），游戏正式开始前也会保留该按钮；按住右下角悬浮按钮并拖动选择原版表情轮盘的一项，松手后通过本体已有的反应同步器发送。轮盘按 viewport 坐标精确居中到按钮，并在响应式 Canvas/UI 尺寸变化后为每个选项保持稳定的未选中基准；被指向的选项仍保留原版向外强调动画，但转完一圈不再让整组项目向右下漂移。松手发送前还会把 viewport 中心逆变换到反应容器的 control 坐标，再交给原版本地动画和网络归一化路径，缩放 Canvas 下也能在正确位置看到发出的表情。“附加设置 → 系统 → 显示联机表情按钮”可实时控制显示，默认开启。
@@ -118,11 +122,11 @@ cp local.properties.example local.properties
 > **注意：** `.env` 文件中必须配置好 `JAVA_HOME`、`ANDROID_HOME`、`DOTNET_BIN`，以及用于编译兼容包的原版 PC DLL 引用路径 (`STS2_ORIGINAL_*_REFERENCE_DIR`)。
 
 ### 4. 同步运行时与依赖
-运行以下脚本，将大型的运行时产物（Godot模板、FMOD等）提取到指定位置（这些文件被 git ignore，需本地生成）：
+准备好本地参考输入后，运行以下脚本，将运行时产物同步到 Git 忽略的目录：
 ```bash
 tools/android/sync-runtime-from-references.sh
 ```
-Android FMOD 引擎与 Godot 原生桥需与 PC 本体的 2.03.06 配套：AAR 同级的 `arm64/` 应包含对应库；若路径不同，可在 `.env` 指定 `STS2_FMOD_ANDROID_LIBS_DIR`。脚本会拒绝旧版或混搭库，不会再次把旧参考库打进 APK。详见 [`doc/build/building-and-packaging.md`](doc/build/building-and-packaging.md)。
+脚本锁定的 FMOD 2.03.06 Android 原生库及 `fmod-release.aar` 来自 Utopia-rise 的 [6.1.0-4.5.0 预编译插件包](https://github.com/utopia-rise/fmod-gdextension/releases/download/6.1.0-4.5.0/addons.zip)。debug/release 输入路径、SHA-256 和 APK 不能替代参考输入的原因见 [FMOD Android 构建输入](doc/build/building-and-packaging.md#44-fmod-android-构建输入)。
 
 ### 5. 编译兼容包 (Compat Packs)
 将 full compatibility family 包和通用 offline bootstrap 一并构建并放入 Assets：
@@ -130,6 +134,8 @@ Android FMOD 引擎与 Godot 原生桥需与 PC 本体的 2.03.06 配套：AAR �
 tools/android/stage-bundled-compat-artifacts.sh
 ```
 现在默认会从单个 checkout 构建 schema 2 扁平化 full family 包，并同时构建最低优先级的通用离线保底包。离线包的 wildcard 只代表允许尽力尝试，不是任意未来版本的兼容保证；probe v2 只接管已理解的运行时 API 形状，在真实 ModelDb 初始化成功后才标记通过，并避免已知失败的相同 pack/version/payload SHA 组合再次自动选中。可单独运行 `offline-bootstrap/tools/test-offline-contract.sh`，验证合成 API 变更和本机已配置的所有原版引用。
+
+当前 Steam `public-beta` build `26909018` 的原版版本号是 **v0.114.0**，不是 v0.113.2。现有 full family 兼容包 `0.7.3-dev` 加入独立的 v0.114.0 target（共 11 个），按原版 DLL 匹配并复用 v0.113 的 Android 补丁。原有 v0.113.x 和正式版 v0.111.1 target 不变。
 
 当前启动配置没有可用兼容包时，点击启动不再只显示错误，而会打开推荐 Bottom Sheet：先推荐与当前本体匹配的内置或已安装 full target；只有没有 full target 命中时，才提供通用离线兜底。用户点“使用推荐并继续”后才会修改当前启动配置，也可以直接从面板进入兼容包管理。
 
@@ -155,6 +161,8 @@ alternative refresh rate，则清空精确 mode ID 并只请求目标刷新率�
 `SurfaceControl`。
 可在“附加设置 → 系统”的预加载下方关闭高刷新请求；同一分区也提供
 默认关闭的性能面板。
+
+“附加设置 → 系统 → 预加载详细管理”新增默认关闭的实验性“原生渲染副本预热”，需使用更新后的完整兼容包。它从静态 VFX 场景和当前战斗提取纯原生绘制替身，原版源节点不进树、不执行 `_Ready()`，但离树实例化仍可能执行构造器。新路径只依赖预加载总开关；旧预热选项保留，可手动全部关闭以单独比较。它不预热音频或托管代码 JIT，不承诺覆盖全部 shader 或消除卡顿。详见[预热边界和诊断](doc/runtime/compat-pack-loading-flow.md)。
 
 全屏渲染分辨率会由 full compat 在游戏启动时应用，也可以在游戏内 Android
 设置页即时切换。根 Window 始终保留 Godot `CanvasItems` 逻辑缩放，只改变

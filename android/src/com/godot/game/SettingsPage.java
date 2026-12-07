@@ -72,6 +72,7 @@ public final class SettingsPage {
 	private static final String[] VSYNC_VALUES = new String[] { "off", "on", "adaptive" };
 	private static final String[] ASPECT_VALUES = new String[] { "auto", "sixteen_by_nine", "sixteen_by_ten", "twenty_one_by_nine", "four_by_three" };
 	private static final String[] RENDERER_VALUES = new String[] { RendererPreference.RENDERER_OPENGL_ES3, RendererPreference.RENDERER_VULKAN };
+	private static final GlesShaderCache.Mode[] GLES_CACHE_MODES = GlesShaderCache.Mode.values();
 	private static final String[] LOG_LEVEL_VALUES = new String[] { ExtraSettingsRepository.LOG_LEVEL_OFF, ExtraSettingsRepository.LOG_LEVEL_INFO, ExtraSettingsRepository.LOG_LEVEL_DEBUG, ExtraSettingsRepository.LOG_LEVEL_VERY_DEBUG };
 	private static final String[] LAUNCHER_STARTUP_VALUES = new String[] { ExtraSettingsPreferences.LAUNCHER_STARTUP_SETTINGS, ExtraSettingsPreferences.LAUNCHER_STARTUP_GAME };
 	private static final String[] DISPLAY_REFRESH_RATE_VALUES = new String[] {
@@ -424,6 +425,9 @@ public final class SettingsPage {
 		});
 		addSpinnerRow(content, R.drawable.ic_text_fields_24, R.string.font_scale, buildFontScaleLabels(), findIntIndex(FONT_SCALE_OPTIONS, settings.optInt("ui_font_scale_percent", 100)), position -> repository.saveSetting(root -> root.put("ui_font_scale_percent", FONT_SCALE_OPTIONS[position])));
 		addSwitchRow(content, R.drawable.ic_build_24, R.string.shader_compatibility_switch, R.string.shader_compatibility_hint, settings.optBoolean("shader_compatibility_mode", false), checked -> repository.saveSetting(root -> root.put("shader_compatibility_mode", checked)));
+		addSpinnerRow(content, R.drawable.ic_layers_24, R.string.gles_cache_disable_title,
+			Arrays.asList(context.getString(R.string.gles_cache_off), context.getString(R.string.gles_cache_particles), context.getString(R.string.gles_cache_all)),
+			RendererPreference.getShaderCacheMode(context).ordinal(), position -> RendererPreference.setShaderCacheMode(context, GLES_CACHE_MODES[position]));
 		return card;
 	}
 
@@ -645,6 +649,8 @@ public final class SettingsPage {
 		addSwitchRow(content, R.drawable.ic_gesture_24, R.string.mobile_two_finger_inspect_switch, R.string.mobile_two_finger_inspect_hint, settings.optBoolean("mobile_two_finger_inspect", true), checked -> repository.saveSetting(root -> root.put("mobile_two_finger_inspect", checked)));
 		addSwitchRow(content, R.drawable.ic_touch_app_24, R.string.floating_mouse_switch, R.string.floating_mouse_hint, settings.optBoolean(ExtraSettingsRepository.KEY_FLOATING_MOUSE_ENABLED, false), checked -> repository.saveSetting(root -> root.put(ExtraSettingsRepository.KEY_FLOATING_MOUSE_ENABLED, checked)));
 		addSwitchRow(content, R.drawable.ic_keyboard_24, R.string.volume_up_soft_keyboard_switch, R.string.volume_up_soft_keyboard_hint, settings.optBoolean("android_volume_up_soft_keyboard", false), checked -> repository.saveSetting(root -> root.put("android_volume_up_soft_keyboard", checked)));
+		addSwitchRow(content, R.drawable.ic_ms_keyboard_24, R.string.builtin_full_keyboard_switch, R.string.builtin_full_keyboard_hint, settings.optBoolean(ExtraSettingsRepository.KEY_BUILTIN_FULL_KEYBOARD, false), checked -> repository.saveSetting(root -> root.put(ExtraSettingsRepository.KEY_BUILTIN_FULL_KEYBOARD, checked)));
+		addSwitchRow(content, R.drawable.ic_ms_keyboard_24, R.string.floating_keyboard_switch, R.string.floating_keyboard_hint, settings.optBoolean(ExtraSettingsRepository.KEY_FLOATING_KEYBOARD_ENABLED, false), checked -> repository.saveSetting(root -> root.put(ExtraSettingsRepository.KEY_FLOATING_KEYBOARD_ENABLED, checked)));
 		return card;
 	}
 
@@ -770,6 +776,13 @@ public final class SettingsPage {
 				new ChoiceOption(labels.get(1), context.getString(R.string.choice_sheet_renderer_vulkan_desc), R.drawable.ic_speed_24)
 			);
 		}
+		if (labelRes == R.string.gles_cache_disable_title) {
+			return Arrays.asList(
+				new ChoiceOption(labels.get(0), context.getString(R.string.gles_cache_off_desc), R.drawable.ic_close_24),
+				new ChoiceOption(labels.get(1), context.getString(R.string.gles_cache_particles_desc), R.drawable.ic_build_24),
+				new ChoiceOption(labels.get(2), context.getString(R.string.gles_cache_all_desc), R.drawable.ic_layers_24)
+			);
+		}
 		if (labelRes == R.string.launcher_startup_behavior_title && labels.size() >= 2) {
 			return Arrays.asList(
 				new ChoiceOption(labels.get(0), context.getString(R.string.choice_sheet_launcher_settings_desc), R.drawable.ic_settings_24),
@@ -835,18 +848,15 @@ public final class SettingsPage {
 
 	private void showChoiceBottomSheet(int titleRes, List<ChoiceOption> options, int selectedIndex, SettingOperation operation, TextView valueView) {
 		BottomSheetDialog dialog = new BottomSheetDialog(context);
-		dialog.setContentView(buildChoiceSheetContent(dialog, titleRes, options, Math.max(0, Math.min(selectedIndex, options.size() - 1)), operation, valueView));
+		ScrollableBottomSheet.setContent(dialog, buildChoiceSheetContent(dialog, titleRes, options, Math.max(0, Math.min(selectedIndex, options.size() - 1)), operation, valueView));
 		configureBottomSheetWindow(dialog);
 		dialog.show();
 	}
 
-	private View buildChoiceSheetContent(BottomSheetDialog dialog, int titleRes, List<ChoiceOption> options, int selectedIndex, SettingOperation operation, TextView valueView) {
-		ScrollView scrollView = bottomSheetScrollView();
+	private LinearLayout buildChoiceSheetContent(BottomSheetDialog dialog, int titleRes, List<ChoiceOption> options, int selectedIndex, SettingOperation operation, TextView valueView) {
 		LinearLayout content = ExtraSettingsUi.vertical(context);
 		int horizontalPadding = ExtraSettingsUi.dp(context, 12);
 		content.setPadding(horizontalPadding, ExtraSettingsUi.dp(context, 12), horizontalPadding, ExtraSettingsUi.dp(context, 24));
-		scrollView.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-		addBottomSheetHandle(content);
 		TextView title = ExtraSettingsUi.text(context, titleRes, 20, ExtraSettingsUi.COLOR_ON_SURFACE, Typeface.BOLD);
 		LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
 		titleParams.setMargins(ExtraSettingsUi.dp(context, 12), 0, ExtraSettingsUi.dp(context, 12), ExtraSettingsUi.dp(context, 8));
@@ -866,7 +876,7 @@ public final class SettingsPage {
 			});
 			content.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 		}
-		return scrollView;
+		return content;
 	}
 
 	private View choiceSheetRow(ChoiceOption option, boolean selected, Runnable onClick) {
@@ -976,17 +986,12 @@ public final class SettingsPage {
 	}
 
 	private void configureBottomSheetWindow(BottomSheetDialog dialog) {
-		configureBottomSheetWindow(dialog, true);
-	}
-
-	private void configureBottomSheetWindow(BottomSheetDialog dialog, boolean draggable) {
 		dialog.setOnShowListener(unused -> {
 			Window window = dialog.getWindow();
 			if (window != null) {
 				window.setDimAmount(0.48f);
 				window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
 			}
-			dialog.getBehavior().setDraggable(draggable);
 		});
 	}
 
@@ -1253,6 +1258,7 @@ public final class SettingsPage {
 		addBottomSheetDismissHandle(content, dialog);
 		content.addView(ExtraSettingsUi.iconTitleRow(context, R.drawable.ic_bolt_24, R.string.preload_advanced_title, R.string.preload_advanced_subtitle, null));
 		ExtraSettingsUi.addSmallSpacing(content, ExtraSettingsUi.body(context, R.string.preload_advanced_master_note));
+		addSwitchRow(content, R.drawable.ic_auto_awesome_24, R.string.preload_render_warmup_switch, R.string.preload_render_warmup_hint, settings.optBoolean("preload_render_warmup_enabled", false), checked -> repository.saveSetting(root -> root.put("preload_render_warmup_enabled", checked)));
 		addSwitchRow(content, R.drawable.ic_layers_24, R.string.preload_startup_common_switch, R.string.preload_startup_common_hint, settings.optBoolean("preload_startup_common_enabled", true), checked -> repository.saveSetting(root -> root.put("preload_startup_common_enabled", checked)));
 		addSwitchRow(content, R.drawable.ic_dashboard_24, R.string.preload_startup_main_menu_switch, R.string.preload_startup_main_menu_hint, settings.optBoolean("preload_startup_main_menu_enabled", true), checked -> repository.saveSetting(root -> root.put("preload_startup_main_menu_enabled", checked)));
 		addSwitchRow(content, R.drawable.ic_rocket_launch_24, R.string.preload_menu_hotspots_switch, R.string.preload_menu_hotspots_hint, settings.optBoolean("preload_menu_hotspots_enabled", false), checked -> repository.saveSetting(root -> root.put("preload_menu_hotspots_enabled", checked)));
@@ -1301,10 +1307,8 @@ public final class SettingsPage {
 		input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
 		input.setText(String.format(Locale.US, "%.2f", currentScale));
 		input.setSelection(input.getText().length());
-		new MaterialAlertDialogBuilder(context)
+		ExtraSettingsUi.scrollableDialog(context, context.getString(R.string.scale_custom_message), input)
 			.setTitle(R.string.scale_custom_title)
-			.setMessage(R.string.scale_custom_message)
-			.setView(input)
 			.setNegativeButton(android.R.string.cancel, null)
 			.setPositiveButton(android.R.string.ok, (dialog, which) -> {
 				try {
@@ -1342,9 +1346,8 @@ public final class SettingsPage {
 			ExtraSettingsUi.addSmallSpacing(content, add);
 			ExtraSettingsUi.addSmallSpacing(content, list);
 			refreshLanCompatibilityList(list, modNames);
-			new MaterialAlertDialogBuilder(context)
+			ExtraSettingsUi.scrollableDialog(context, content)
 				.setTitle(R.string.lan_compatibility_mod_list_dialog_title)
-				.setView(content)
 				.setPositiveButton(android.R.string.ok, null)
 				.show();
 		} catch (Exception exception) {
@@ -1398,9 +1401,8 @@ public final class SettingsPage {
 		input.setSingleLine(true);
 		input.setText(initialValue);
 		input.setSelection(input.getText().length());
-		AlertDialog dialog = new MaterialAlertDialogBuilder(context)
+		AlertDialog dialog = ExtraSettingsUi.scrollableDialog(context, input)
 			.setTitle(titleResId)
-			.setView(input)
 			.setNegativeButton(android.R.string.cancel, null)
 			.setPositiveButton(android.R.string.ok, null)
 			.create();

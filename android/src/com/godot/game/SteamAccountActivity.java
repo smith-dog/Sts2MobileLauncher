@@ -121,6 +121,7 @@ public class SteamAccountActivity extends AppCompatActivity {
     private Thread manifestListThread;
     private String manifestAccountKey = "";
     private Sts2SteamPayloadDownloader.ManifestOption selectedManifest;
+	private boolean payloadImported;
 	private TextView payloadConcurrentChunksValueView;
 	private MaterialButton downloadButton;
 	private MaterialButton loginButton;
@@ -141,6 +142,7 @@ public class SteamAccountActivity extends AppCompatActivity {
 	private String pendingAuthUsername;
 	private String pendingAuthPassword;
 	private AlertDialog steamAuthDialog;
+	private TextView steamGuardCodeMessage;
 	private String steamAuthDialogKey = "";
 	private String suppressedConfirmationTransactionId = "";
 	private IBinder lastHandledAuthTerminalBinder;
@@ -184,6 +186,7 @@ public class SteamAccountActivity extends AppCompatActivity {
             selectedBranch = savedInstanceState.getInt("download_branch", BRANCH_PUBLIC);
             customManifestMode = savedInstanceState.getBoolean("custom_manifest");
             manualManifestMode = savedInstanceState.getBoolean("manual_manifest");
+            if (savedInstanceState.getBoolean("payload_imported")) recordPayloadImportResult();
         }
 		buildUi();
         if (savedInstanceState != null) {
@@ -201,6 +204,7 @@ public class SteamAccountActivity extends AppCompatActivity {
         state.putInt("download_branch", selectedBranch);
         state.putBoolean("custom_manifest", customManifestMode);
         state.putBoolean("manual_manifest", manualManifestMode);
+        state.putBoolean("payload_imported", payloadImported);
         state.putString("custom_branch_text", inputText(customBranchInput));
         state.putString("manifest_id_text", inputText(manifestIdInput));
         state.putString("manifest_request_branch", inputText(manifestRequestBranchInput));
@@ -1219,19 +1223,9 @@ public class SteamAccountActivity extends AppCompatActivity {
 			String current = SteamSettings.getCloudMode(this);
 			BottomSheetDialog dialog = new BottomSheetDialog(this);
 			LinearLayout sheetRoot = ExtraSettingsUi.vertical(this);
-			sheetRoot.setBackgroundColor(ExtraSettingsUi.COLOR_SURFACE);
 			int pad = ExtraSettingsUi.dp(this, 20);
 			sheetRoot.setPadding(pad, ExtraSettingsUi.dp(this, 12), pad, ExtraSettingsUi.dp(this, 28));
 
-			View handle = new View(this);
-			GradientDrawable handleBg = new GradientDrawable();
-			handleBg.setColor(ExtraSettingsUi.COLOR_OUTLINE);
-			handleBg.setCornerRadius(ExtraSettingsUi.dp(this, 100));
-			handle.setBackground(handleBg);
-			LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(ExtraSettingsUi.dp(this, 36), ExtraSettingsUi.dp(this, 4));
-			handleParams.gravity = Gravity.CENTER_HORIZONTAL;
-			handleParams.bottomMargin = ExtraSettingsUi.dp(this, 12);
-			sheetRoot.addView(handle, handleParams);
 			sheetRoot.addView(ExtraSettingsUi.sectionTitle(this, R.string.steam_cloud_mode_title));
 
 			for (int i = 0; i < values.size(); i++) {
@@ -1269,25 +1263,8 @@ public class SteamAccountActivity extends AppCompatActivity {
 				sheetRoot.addView(option, optionParams);
 			}
 
-			ScrollView scroll = new ScrollView(this);
-			scroll.setFillViewport(true);
-			scroll.addView(sheetRoot, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-			dialog.setContentView(scroll);
+			ScrollableBottomSheet.setContent(dialog, sheetRoot);
 			dialog.setOnShowListener(shown -> {
-				FrameLayout bottomSheet = dialog.findViewById(com.google.android.material.R.id.design_bottom_sheet);
-				if (bottomSheet != null) {
-					bottomSheet.setBackgroundColor(ExtraSettingsUi.COLOR_SURFACE);
-					ViewGroup.LayoutParams params = bottomSheet.getLayoutParams();
-					if (params != null) {
-						params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-						bottomSheet.setLayoutParams(params);
-					}
-					com.google.android.material.bottomsheet.BottomSheetBehavior<FrameLayout> behavior =
-						com.google.android.material.bottomsheet.BottomSheetBehavior.from(bottomSheet);
-					behavior.setSkipCollapsed(true);
-					behavior.setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
-					behavior.setDraggable(true);
-				}
 				if (dialog.getWindow() != null) {
 					dialog.getWindow().setDimAmount(0.48f);
 				}
@@ -1339,8 +1316,6 @@ public class SteamAccountActivity extends AppCompatActivity {
 			return;
 		}
 		LinearLayout content = ExtraSettingsUi.vertical(this);
-		int padding = ExtraSettingsUi.dp(this, 8);
-		content.setPadding(padding, padding, padding, 0);
 
 		TextInputLayout usernameLayout = new TextInputLayout(this);
 		usernameLayout.setHint(getString(R.string.steam_username_hint));
@@ -1368,10 +1343,8 @@ public class SteamAccountActivity extends AppCompatActivity {
 			username.setText(snapshot.accountName);
 			username.setSelection(username.getText() == null ? 0 : username.getText().length());
 		}
-		AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+		AlertDialog dialog = ExtraSettingsUi.scrollableDialog(this, getString(R.string.steam_login_message), content)
 			.setTitle(R.string.steam_login)
-			.setMessage(R.string.steam_login_message)
-			.setView(content)
 			.setNegativeButton(android.R.string.cancel, null)
 			.setPositiveButton(R.string.steam_login, null)
 			.create();
@@ -1535,18 +1508,23 @@ public class SteamAccountActivity extends AppCompatActivity {
 		String transactionId = snapshot.getTransactionId() == null ? "" : snapshot.getTransactionId();
 		String key = "code:" + transactionId + ":" + type.name() + ":" + snapshot.getPreviousCodeRejected();
 		if (steamAuthDialog != null && key.equals(steamAuthDialogKey)) {
-			steamAuthDialog.setMessage(snapshot.getMessage());
+			steamGuardCodeMessage.setText(snapshot.getMessage());
 			return;
 		}
 		dismissSteamAuthDialog();
+		LinearLayout content = ExtraSettingsUi.vertical(this);
+		steamGuardCodeMessage = new TextView(this, null, com.google.android.material.R.attr.materialAlertDialogBodyTextStyle);
+		steamGuardCodeMessage.setText(snapshot.getMessage());
+		LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+		messageParams.bottomMargin = ExtraSettingsUi.dp(this, 12);
+		content.addView(steamGuardCodeMessage, messageParams);
 		EditText input = new EditText(this);
 		input.setSingleLine(true);
 		input.setHint(R.string.steam_guard_code_hint);
 		input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
-		AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+		content.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+		AlertDialog dialog = ExtraSettingsUi.scrollableDialog(this, content)
 			.setTitle(R.string.steam_guard_title)
-			.setMessage(snapshot.getMessage())
-			.setView(input)
 			.setCancelable(false)
 			.setNegativeButton(R.string.steam_guard_cancel_login_button, (ignored, which) -> cancelSteamAuthentication())
 			.setPositiveButton(android.R.string.ok, null)
@@ -1578,6 +1556,7 @@ public class SteamAccountActivity extends AppCompatActivity {
 			if (steamAuthDialog == dialog) {
 				steamAuthDialog = null;
 				steamAuthDialogKey = "";
+				steamGuardCodeMessage = null;
 			}
 		});
 		dialog.show();
@@ -1587,6 +1566,7 @@ public class SteamAccountActivity extends AppCompatActivity {
 		AlertDialog dialog = steamAuthDialog;
 		steamAuthDialog = null;
 		steamAuthDialogKey = "";
+		steamGuardCodeMessage = null;
 		if (dialog != null && dialog.isShowing()) {
 			dialog.dismiss();
 		}
@@ -1645,6 +1625,11 @@ public class SteamAccountActivity extends AppCompatActivity {
 		}
 	}
 
+	private void recordPayloadImportResult() {
+		payloadImported = true;
+		setResult(RESULT_OK, new Intent());
+	}
+
 	private void startPayloadDownload() {
         Sts2SteamPayloadDownloader.Selection selection = resolvePayloadSelection();
         if (selection == null) return;
@@ -1688,6 +1673,7 @@ public class SteamAccountActivity extends AppCompatActivity {
 				}, control);
 				String result = getString(R.string.status_import_game_payload_done, status.shortVersionLabel());
 				runOnUiThread(() -> {
+					if (status.ready && !isDestroyed()) recordPayloadImportResult();
 					busy = false;
 					downloadingPayload = false;
 					activeDownloadControl = null;

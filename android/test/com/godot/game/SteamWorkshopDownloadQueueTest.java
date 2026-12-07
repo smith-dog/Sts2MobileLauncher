@@ -33,6 +33,7 @@ public class SteamWorkshopDownloadQueueTest {
 		activity = Robolectric.buildActivity(SteamWorkshopActivity.class).get();
 		activity.setTheme(R.style.Theme_Sts2ExtraSettings);
 		activity.setContentView(new FrameLayout(activity));
+		setLibraryReady(true); // The merge tests exercise an admitted, populated local library.
 		SteamWorkshopPreferences.setDownloadBranchMode(activity, SteamWorkshopPreferences.BRANCH_MODE_ASK);
 		SteamWorkshopPreferences.setSupplyStationEnabled(activity, false);
 		queue = (List<Object>) field(activity, "pendingDownloadQueue");
@@ -48,7 +49,7 @@ public class SteamWorkshopDownloadQueueTest {
 		for (int index = 1; index <= 5; index++) addActive("9000" + index);
 		SteamWorkshopDownloader.BranchOption installedBranch = option("public-beta", "18446744073709551614");
 		Object oldUpdate = pending("90006", installedBranch, true);
-		Object oldDownload = pending("90007", null, false);
+		Object oldDownload = pending("90007", option("", ""), false);
 		queue.add(oldUpdate);
 		queue.add(oldDownload);
 		List<SteamWorkshopCatalog.RequiredItem> required = Arrays.asList(required("90001"), required("90006"), required("90007"), required("90008"), required("90008"));
@@ -92,6 +93,41 @@ public class SteamWorkshopDownloadQueueTest {
 		assertEquals(Arrays.asList("90001"), queuedIds());
 		assertSame(otherBranch, queue.get(0));
 		assertEquals(1, tasks.size());
+	}
+
+	@Test public void activeSteamDownloadDoesNotDiscardTheSameBranchFromStation() throws Exception {
+		addActive("90001");
+		Field selectedOption = tasks.get("90001").getClass().getDeclaredField("selectedOption");
+		selectedOption.setAccessible(true);
+		selectedOption.set(tasks.get("90001"), option("public-beta", ""));
+		SteamWorkshopDownloader.BranchOption station = new SteamWorkshopDownloader.BranchOption("public-beta", "", "",
+			top.apricityx.workshop.workshop.SpireSupplyStationClient.SOURCE, "", "", "", 0L, "", 0L);
+		Object pendingStation = pending("90001", station, false);
+		queue.add(pendingStation);
+
+		invoke("pumpDownloadQueue", new Class<?>[0]);
+
+		assertEquals(Arrays.asList("90001"), queuedIds());
+		assertSame(pendingStation, queue.get(0));
+	}
+
+	@Test public void unreadyQueueNeitherAcceptsPrerequisitesNorStartsExistingWork() throws Exception {
+		setLibraryReady(false);
+		Object existing = pending("90001", option("public-beta", "41"), true);
+		queue.add(existing);
+
+		merge(Arrays.asList(required("90002")), "90003");
+		invoke("pumpDownloadQueue", new Class<?>[0]);
+
+		assertEquals(Arrays.asList("90001"), queuedIds());
+		assertSame(existing, queue.get(0));
+		assertTrue(tasks.isEmpty());
+	}
+
+	private void setLibraryReady(boolean ready) throws Exception {
+		Field state = SteamWorkshopActivity.class.getDeclaredField("libraryReady");
+		state.setAccessible(true);
+		state.setBoolean(activity, ready);
 	}
 
 	private void merge(List<SteamWorkshopCatalog.RequiredItem> required, String currentId) throws Exception {

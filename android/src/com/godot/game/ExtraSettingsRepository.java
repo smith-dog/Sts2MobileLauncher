@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.system.OsConstants;
 import android.text.TextUtils;
 import android.text.format.Formatter;
 
@@ -21,13 +22,16 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -51,6 +55,9 @@ public final class ExtraSettingsRepository {
 	public static final String KEY_SCREEN_ROTATION_MODE = "android_screen_rotation_mode";
 	public static final String KEY_IN_GAME_OVERLAY_ENABLED = "android_in_game_overlay_enabled";
 	public static final String KEY_FLOATING_MOUSE_ENABLED = "android_floating_mouse_enabled";
+	public static final String KEY_BUILTIN_FULL_KEYBOARD = "android_builtin_full_keyboard";
+	public static final String KEY_FLOATING_KEYBOARD_ENABLED = "android_floating_keyboard_enabled";
+	public static final String KEY_VOLUME_UP_SOFT_KEYBOARD = "android_volume_up_soft_keyboard";
 	public static final String KEY_DEV_TOOLS_ENABLED = "android_dev_tools_enabled";
 	public static final String KEY_DEV_INSPECTOR_WRITABLE = "android_dev_inspector_writable";
 	public static final String LOG_LEVEL_OFF = "off";
@@ -104,12 +111,29 @@ public final class ExtraSettingsRepository {
 		this.context = context;
 	}
 
-	public void ensureAppDirectories() {
+	/** Worker readiness gate for settings/store entry. A clean receipt needs no MOD tree walk. */
+	public void ensureAppDirectories() throws IOException {
 		ensureDirectory(getAccountRootDir());
-		File modsRoot = getModsRootDir();
-		ensureDirectory(modsRoot);
-		recoverWorkshopInstallTransactions(modsRoot);
-		normalizeRuntimeModAliases(modsRoot);
+		new ModInstallStore(context.getFilesDir(), getModsRootDir()).recover();
+	}
+
+	/** Run on the launch worker, once for the actual launch, including for manually copied MODs. */
+	public File prepareModsForLaunch() throws IOException {
+		ensureDirectory(getAccountRootDir());
+		File modsRoot = getModsRootDir().getAbsoluteFile();
+		maintainMods(modsRoot, true);
+		return modsRoot;
+	}
+
+	private void maintainMods(File modsRoot, boolean normalizeAliases) throws IOException {
+		new ModInstallStore(context.getFilesDir(), modsRoot).recover(() -> {
+			try {
+				if (normalizeAliases) normalizeRuntimeModAliases(modsRoot, false);
+				else scanManifests(modsRoot, modsRoot, ScanMode.RECOVER_ONLY);
+			} finally {
+				ModManifestCache.invalidatePath(modsRoot);
+			}
+		});
 	}
 
 	public void saveSetting(JsonMutator mutator) throws Exception {
@@ -159,6 +183,7 @@ public final class ExtraSettingsRepository {
 		putVector(settings, "window_size", 1920, 1080);
 		putVector(settings, "fullscreen_render_size", 0, 0);
 		settings.put("preload_enabled", true);
+		settings.put("preload_render_warmup_enabled", false);
 		settings.put("preload_startup_common_enabled", true);
 		settings.put("preload_startup_main_menu_enabled", true);
 		settings.put("preload_menu_hotspots_enabled", false);
@@ -207,6 +232,8 @@ public final class ExtraSettingsRepository {
 		settings.put("quick_sl_enabled", true);
 		settings.put(KEY_IN_GAME_OVERLAY_ENABLED, false);
 		settings.put(KEY_FLOATING_MOUSE_ENABLED, false);
+		settings.put(KEY_BUILTIN_FULL_KEYBOARD, false);
+		settings.put(KEY_FLOATING_KEYBOARD_ENABLED, false);
 		settings.put(KEY_DEV_TOOLS_ENABLED, false);
 		settings.put(KEY_DEV_INSPECTOR_WRITABLE, false);
 		settings.put("mod_settings", JSONObject.NULL);
@@ -221,6 +248,7 @@ public final class ExtraSettingsRepository {
 		changed |= putIfMissing(settings, "aspect_ratio", "auto");
 		changed |= putIfMissing(settings, "shader_compatibility_mode", false);
 		changed |= putIfMissing(settings, "preload_enabled", true);
+		changed |= putIfMissing(settings, "preload_render_warmup_enabled", false);
 		changed |= putIfMissing(settings, "preload_startup_common_enabled", true);
 		changed |= putIfMissing(settings, "preload_startup_main_menu_enabled", true);
 		changed |= putIfMissing(settings, "preload_menu_hotspots_enabled", false);
@@ -273,6 +301,8 @@ public final class ExtraSettingsRepository {
 		changed |= putIfMissing(settings, "quick_sl_enabled", true);
 		changed |= putIfMissing(settings, KEY_IN_GAME_OVERLAY_ENABLED, false);
 		changed |= putIfMissing(settings, KEY_FLOATING_MOUSE_ENABLED, false);
+		changed |= putIfMissing(settings, KEY_BUILTIN_FULL_KEYBOARD, false);
+		changed |= putIfMissing(settings, KEY_FLOATING_KEYBOARD_ENABLED, false);
 		changed |= putIfMissing(settings, KEY_DEV_TOOLS_ENABLED, false);
 		changed |= putIfMissing(settings, KEY_DEV_INSPECTOR_WRITABLE, false);
 		return changed;
@@ -284,6 +314,19 @@ public final class ExtraSettingsRepository {
 		} catch (Exception exception) {
 			return false;
 		}
+	}
+
+	/** Built-in full PC keyboard switch; off keeps the original system IME path. */
+	public boolean isBuiltinFullKeyboardEnabled() {
+		try {
+			return loadSettingsJson().optBoolean(KEY_BUILTIN_FULL_KEYBOARD, false);
+		} catch (Exception exception) {
+			return false;
+		}
+	}
+
+	public static boolean isBuiltinKeyboardEnabled(android.content.Context context) {
+		return new ExtraSettingsRepository(context).isBuiltinFullKeyboardEnabled();
 	}
 
 	public boolean isDevToolsEnabled() {
@@ -563,6 +606,7 @@ public final class ExtraSettingsRepository {
 
 	public void resetPreloadAdvancedDefaults() throws Exception {
 		saveSetting(settings -> {
+			settings.put("preload_render_warmup_enabled", false);
 			settings.put("preload_startup_common_enabled", true);
 			settings.put("preload_startup_main_menu_enabled", true);
 			settings.put("preload_menu_hotspots_enabled", false);
@@ -662,7 +706,7 @@ public final class ExtraSettingsRepository {
 	}
 
 	public void exportFullDataBackupZip(Uri outputUri) throws Exception {
-		ensureAppDirectories();
+		prepareModsForLaunch(); // Never archive a half-published legacy Workshop installation.
 		File dataRoot = context.getDataDir();
 		try (OutputStream rawStream = context.getContentResolver().openOutputStream(outputUri, "w");
 			 BufferedOutputStream bufferedOutputStream = new BufferedOutputStream(requireNonNull(rawStream));
@@ -701,36 +745,30 @@ public final class ExtraSettingsRepository {
 					copyDirectoryContents(restoredSharedPreferencesRoot, sharedPreferencesRoot);
 				}
 			}
-			ensureAppDirectories();
+			prepareModsForLaunch();
 		} finally {
+			// Data/ and legacy files/ restores may replace every profile, even on partial failure.
+			ModManifestCache.invalidateAll();
 			deleteRecursively(tempRoot);
 		}
 	}
 
-	public String importMod(Uri inputUri) throws Exception {
-		PreparedModImport preparedImport = prepareModImport(inputUri);
-		return commitPreparedModImport(preparedImport, true, false);
-	}
 
-	public String importDownloadedModFile(File sourceFile, String displayName) throws Exception {
-		PreparedModImport preparedImport = prepareDownloadedModImport(sourceFile, displayName);
-		return commitPreparedModImport(preparedImport, true, false);
-	}
 
 	public PreparedModImport prepareDownloadedModDirectory(File sourceDirectory, String displayName) throws Exception {
-		if (sourceDirectory == null || !sourceDirectory.isDirectory()) {
+		if (sourceDirectory == null || !OsConstants.S_ISDIR(ModInstallStore.modeNoFollow(sourceDirectory))) {
 			throw new IOException(context.getString(R.string.workshop_download_missing_directory));
 		}
-		File singleZip = findSingleImportZip(sourceDirectory);
-		if (singleZip != null) {
-			return prepareDownloadedModImport(singleZip, TextUtils.isEmpty(displayName) ? singleZip.getName() : displayName);
+		File singleArchive = findSingleImportArchive(sourceDirectory);
+		if (singleArchive != null) {
+			return prepareDownloadedModImport(singleArchive, TextUtils.isEmpty(displayName) ? singleArchive.getName() : displayName);
 		}
 		File stagingRoot = createModImportTempRoot();
 		deleteRecursively(stagingRoot);
 		ensureDirectory(stagingRoot);
 		try {
 			copyDirectoryContentsForModImport(sourceDirectory, stagingRoot);
-			return finishPreparedModImport(stagingRoot, displayName, sanitizeFileName(TextUtils.isEmpty(displayName) ? sourceDirectory.getName() : displayName));
+			return finishPreparedModImport(stagingRoot, displayName, sanitizeFileName(TextUtils.isEmpty(displayName) ? sourceDirectory.getName() : displayName), true);
 		} catch (Exception exception) {
 			deleteRecursively(stagingRoot);
 			throw exception;
@@ -746,12 +784,24 @@ public final class ExtraSettingsRepository {
 			String normalizedName = (displayName == null) ? "imported_mod" : sanitizeFileName(displayName);
 			String lowerName = normalizedName.toLowerCase(Locale.ROOT);
 			boolean shouldUnzip = lowerName.endsWith(".zip") || isZipUri(inputUri);
+			boolean fullPackage = shouldUnzip;
 			if (shouldUnzip) {
 				unzipIntoDirectory(inputUri, stagingRoot);
 			} else {
-				copyUriToFile(inputUri, new File(stagingRoot, normalizedName));
+				File archiveSource = new File(stagingRoot.getParentFile(), stagingRoot.getName() + "-source-" + normalizedName);
+				try {
+					copyUriToFile(inputUri, archiveSource);
+					if (ArchiveExtractor.isArchive(archiveSource)) {
+						fullPackage = true;
+						extractArchiveFile(archiveSource, stagingRoot);
+					} else {
+						copyRecursively(archiveSource, new File(stagingRoot, normalizedName));
+					}
+				} finally {
+					deleteRecursively(archiveSource);
+				}
 			}
-			return finishPreparedModImport(stagingRoot, displayName, normalizedName);
+			return finishPreparedModImport(stagingRoot, displayName, normalizedName, fullPackage);
 		} catch (Exception exception) {
 			deleteRecursively(stagingRoot);
 			throw exception;
@@ -759,7 +809,7 @@ public final class ExtraSettingsRepository {
 	}
 
 	public PreparedModImport prepareDownloadedModImport(File sourceFile, String displayName) throws Exception {
-		if (sourceFile == null || !sourceFile.isFile()) {
+		if (sourceFile == null || !OsConstants.S_ISREG(ModInstallStore.modeNoFollow(sourceFile))) {
 			throw new IOException(context.getString(R.string.nexus_mod_store_download_missing_file));
 		}
 		File stagingRoot = createModImportTempRoot();
@@ -768,29 +818,27 @@ public final class ExtraSettingsRepository {
 		try {
 			String normalizedName = sanitizeFileName(TextUtils.isEmpty(displayName) ? sourceFile.getName() : displayName);
 			String lowerName = normalizedName.toLowerCase(Locale.ROOT);
-			boolean shouldUnzip = lowerName.endsWith(".zip") || isZipFile(sourceFile);
-			if (shouldUnzip) {
+			boolean zipArchive = lowerName.endsWith(".zip") || isZipFile(sourceFile);
+			boolean shouldUnzip = zipArchive || ArchiveExtractor.isArchive(sourceFile);
+			if (zipArchive) {
 				unzipFileIntoDirectory(sourceFile, stagingRoot);
+			} else if (shouldUnzip) {
+				extractArchiveFile(sourceFile, stagingRoot);
 			} else {
 				copyRecursively(sourceFile, new File(stagingRoot, normalizedName));
 			}
-			return finishPreparedModImport(stagingRoot, displayName, normalizedName);
+			return finishPreparedModImport(stagingRoot, displayName, normalizedName, shouldUnzip);
 		} catch (Exception exception) {
 			deleteRecursively(stagingRoot);
 			throw exception;
 		}
 	}
 
-	private PreparedModImport finishPreparedModImport(File stagingRoot, String displayName, String normalizedName) throws IOException {
-		validateModImportPaths(stagingRoot);
-		normalizeRuntimeModAliases(stagingRoot);
-		List<ModEntry> incomingEntries = new ArrayList<>();
-		collectManifestFiles(stagingRoot, stagingRoot, incomingEntries);
-		List<String> relativeFilePaths = collectRelativeFilePaths(stagingRoot);
-		List<ModImportConflict> conflicts = findImportConflicts(incomingEntries);
-		PreparedModImport preparedImport = new PreparedModImport(stagingRoot, displayName, normalizedName, incomingEntries, conflicts, Collections.emptyList(), relativeFilePaths);
-		List<ModImportPathConflict> pathConflicts = findImportPathConflicts(preparedImport, conflicts);
-		return new PreparedModImport(stagingRoot, displayName, normalizedName, incomingEntries, conflicts, pathConflicts, relativeFilePaths);
+	private PreparedModImport finishPreparedModImport(File stagingRoot, String displayName, String normalizedName, boolean fullPackage) throws IOException {
+		File modsRoot = getModsRootDir().getAbsoluteFile();
+		maintainMods(modsRoot, false);
+		List<ModEntry> incomingEntries = normalizeRuntimeModAliases(stagingRoot, true);
+		return new PreparedModImport(stagingRoot, displayName, normalizedName, incomingEntries, modsRoot, fullPackage && !incomingEntries.isEmpty());
 	}
 
 	public String commitPreparedModImport(PreparedModImport preparedImport, boolean replaceExistingConflicts) throws Exception {
@@ -798,25 +846,23 @@ public final class ExtraSettingsRepository {
 	}
 
 	public String commitPreparedModImport(PreparedModImport preparedImport, boolean replaceExistingConflicts, boolean allowPathConflicts) throws Exception {
-		if (preparedImport == null || preparedImport.stagingRoot == null || !preparedImport.stagingRoot.isDirectory()) {
-			throw new IOException("Prepared MOD import is no longer available.");
-		}
 		try {
+			requirePreparedModImport(preparedImport);
+			maintainMods(preparedImport.modsRoot, false);
 			List<ModImportConflict> idConflicts = replaceExistingConflicts ? findCurrentImportConflicts(preparedImport) : Collections.emptyList();
-			List<ModImportPathConflict> pathConflicts = findCurrentImportPathConflicts(preparedImport, idConflicts);
-			if (!allowPathConflicts && !pathConflicts.isEmpty()) {
-				throw new ModImportPathConflictException(pathConflicts);
+			ModInstallStore store = new ModInstallStore(context.getFilesDir(), preparedImport.modsRoot);
+			try (ModInstallStore.Transaction transaction = store.beginInstall(preparedImport.stagingRoot, "",
+				toInstallModules(preparedImport.stagingRoot, preparedImport.incomingEntries, ""),
+				toInstallModules(preparedImport.modsRoot, conflictEntries(idConflicts), ""),
+				preparedImport.isReplaceTrackedFiles(), allowPathConflicts, false)) {
+				JSONObject settings = loadSettingsJson();
+				ensureModSettings(settings).put("mods_enabled", true);
+				saveSettingsJson(settings);
+				transaction.commit();
+				preparedImport.fileNotice = formatInstallNotice(transaction.preservedPaths, transaction.untrackedModIds);
+			} catch (ModInstallStore.OverwriteException exception) {
+				throw new ModImportPathConflictException(toPathConflicts(exception.paths));
 			}
-			if (replaceExistingConflicts) {
-				deleteExistingImportConflicts(idConflicts);
-			}
-			File modsRoot = getModsRootDir();
-			ensureDirectory(modsRoot);
-			copyDirectoryContents(preparedImport.stagingRoot, modsRoot);
-			normalizeRuntimeModAliases(modsRoot);
-			JSONObject settings = loadSettingsJson();
-			ensureModSettings(settings).put("mods_enabled", true);
-			saveSettingsJson(settings);
 			return preparedImport.normalizedName;
 		} finally {
 			discardPreparedModImport(preparedImport);
@@ -828,65 +874,29 @@ public final class ExtraSettingsRepository {
 	}
 
 	public WorkshopModImportResult commitPreparedWorkshopModImport(PreparedModImport preparedImport, String rawGroupName, String publishedFileId, String workshopBranch, boolean replaceExistingConflicts) throws Exception {
-		if (preparedImport == null || preparedImport.stagingRoot == null || !preparedImport.stagingRoot.isDirectory()) {
-			throw new IOException("Prepared MOD import is no longer available.");
-		}
-		File stagingInstallRoot = null;
-		File backupInstallRoot = null;
-		File installRoot = null;
-		boolean handedOff = false;
+		ModInstallStore.Transaction transaction = null;
 		try {
+			requirePreparedModImport(preparedImport);
+			maintainMods(preparedImport.modsRoot, false);
+			File installRoot = getWorkshopItemInstallDir(rawGroupName, publishedFileId, workshopBranch);
+			String prefix = requireModRelativePath(preparedImport.modsRoot, installRoot);
 			List<ModImportConflict> idConflicts = replaceExistingConflicts ? findCurrentWorkshopImportConflicts(preparedImport, rawGroupName, publishedFileId, workshopBranch) : Collections.emptyList();
-			if (replaceExistingConflicts) {
-				deleteExistingImportConflicts(idConflicts);
-			}
-			installRoot = getWorkshopItemInstallDir(rawGroupName, publishedFileId, workshopBranch);
-			File branchDirectory = installRoot.getParentFile();
-			if (branchDirectory != null) {
-				ensureDirectory(branchDirectory);
-			}
-			File groupDirectory = getWorkshopGroupDir(rawGroupName);
-			if (groupDirectory != null) {
-				ensureDirectory(groupDirectory);
-			}
-			File parent = installRoot.getParentFile();
-			if (parent == null) {
-				throw new IOException("Workshop install directory has no parent: " + installRoot);
-			}
-			String safeName = installRoot.getName();
-			stagingInstallRoot = new File(parent, "." + safeName + ".incoming-" + UUID.randomUUID());
-			backupInstallRoot = new File(parent, "." + safeName + ".backup-" + UUID.randomUUID());
-			ensureDirectory(stagingInstallRoot);
-			copyDirectoryContents(preparedImport.stagingRoot, stagingInstallRoot);
-			normalizeRuntimeModAliases(stagingInstallRoot);
-			if (installRoot.exists() || isSymbolicLink(installRoot)) {
-				if (!installRoot.renameTo(backupInstallRoot)) {
-					throw new IOException("Unable to stage existing Workshop install: " + installRoot);
-				}
-			}
-			if (!stagingInstallRoot.renameTo(installRoot)) {
-				if (backupInstallRoot.exists()) {
-					backupInstallRoot.renameTo(installRoot);
-				}
-				throw new IOException("Unable to publish Workshop install: " + installRoot);
-			}
+			transaction = new ModInstallStore(context.getFilesDir(), preparedImport.modsRoot).beginInstall(
+				preparedImport.stagingRoot, prefix,
+				toInstallModules(preparedImport.stagingRoot, preparedImport.incomingEntries, prefix),
+				toInstallModules(preparedImport.modsRoot, conflictEntries(idConflicts), ""), true, false, true);
 			JSONObject settings = loadSettingsJson();
 			ensureModSettings(settings).put("mods_enabled", true);
 			saveSettingsJson(settings);
 			List<ModEntry> installedEntries = listInstalledModManifestsUnder(installRoot);
-			WorkshopModImportResult result = new WorkshopModImportResult(installRoot, installedEntries, preparedImport.normalizedName, backupInstallRoot.exists() ? backupInstallRoot : null);
-			handedOff = true;
-			return result;
+			preparedImport.fileNotice = formatInstallNotice(transaction.preservedPaths, transaction.untrackedModIds);
+			return new WorkshopModImportResult(installRoot, installedEntries, preparedImport.normalizedName, transaction, preparedImport.fileNotice);
 		} catch (Exception exception) {
-			if (!handedOff) {
-				if (installRoot != null && installRoot.exists() && backupInstallRoot != null && backupInstallRoot.exists()) {
-					deleteRecursively(installRoot);
-				}
-				if (installRoot != null && !installRoot.exists() && backupInstallRoot != null && backupInstallRoot.exists()) {
-					backupInstallRoot.renameTo(installRoot);
-				}
-				if (stagingInstallRoot != null && stagingInstallRoot.exists()) {
-					deleteRecursively(stagingInstallRoot);
+			if (transaction != null) {
+				try {
+					transaction.close();
+				} catch (IOException rollbackException) {
+					exception.addSuppressed(rollbackException);
 				}
 			}
 			throw exception;
@@ -895,26 +905,17 @@ public final class ExtraSettingsRepository {
 		}
 	}
 
-	public void finalizeWorkshopModImport(WorkshopModImportResult result) {
-		if (result == null || result.backupRoot == null || !result.backupRoot.exists()) {
-			return;
-		}
-		try {
-			deleteRecursively(result.backupRoot);
-		} catch (RuntimeException ignored) {
-			// The published install and index remain usable; startup recovery will retry cleanup.
+	public void finalizeWorkshopModImport(WorkshopModImportResult result) throws IOException {
+		if (result != null) {
+			try (ModInstallStore.Transaction transaction = result.transaction) {
+				transaction.commit();
+			}
 		}
 	}
 
-	public void rollbackWorkshopModImport(WorkshopModImportResult result) {
-		if (result == null || result.installRoot == null) {
-			return;
-		}
-		if (result.installRoot.exists() && result.backupRoot != null && result.backupRoot.exists()) {
-			deleteRecursively(result.installRoot);
-		}
-		if (!result.installRoot.exists() && result.backupRoot != null && result.backupRoot.exists()) {
-			result.backupRoot.renameTo(result.installRoot);
+	public void rollbackWorkshopModImport(WorkshopModImportResult result) throws IOException {
+		if (result != null) {
+			result.transaction.close();
 		}
 	}
 
@@ -923,6 +924,89 @@ public final class ExtraSettingsRepository {
 			deleteRecursively(preparedImport.stagingRoot);
 		}
 	}
+
+	private void requirePreparedModImport(PreparedModImport preparedImport) throws IOException {
+		if (preparedImport == null || preparedImport.stagingRoot == null || !preparedImport.stagingRoot.isDirectory()) {
+			throw new IOException("Prepared MOD import is no longer available.");
+		}
+		if (!getModsRootDir().getCanonicalFile().equals(preparedImport.modsRoot.getCanonicalFile())) {
+			throw new IOException("The selected MOD directory changed. Import the MOD again in the intended launch profile.");
+		}
+	}
+
+	private String requireModRelativePath(File root, File file) throws IOException {
+		String rootPath = root.getAbsoluteFile().getPath();
+		String filePath = file.getAbsoluteFile().getPath();
+		if (!filePath.startsWith(rootPath + File.separator)) {
+			throw new IOException("MOD path is outside its installation directory: " + file);
+		}
+		return filePath.substring(rootPath.length() + 1).replace(File.separatorChar, '/');
+	}
+
+	private List<ModInstallStore.Module> toInstallModules(File sourceRoot, List<ModEntry> entries, String prefix) throws IOException {
+		List<ModInstallStore.Module> modules = new ArrayList<>();
+		String pathPrefix = prefix.isEmpty() ? "" : prefix + "/";
+		for (ModEntry entry : entries) {
+			if (!isSafeModBaseName(entry.modId) || !isSafeModBaseName(entry.pckName)) {
+				throw new IOException("Invalid MOD file name.");
+			}
+			Set<String> paths = new LinkedHashSet<>();
+			paths.add(pathPrefix + requireModRelativePath(sourceRoot, entry.manifestFile));
+			File parent = entry.manifestFile.getParentFile();
+			for (String name : new String[] {entry.modId + ".json", entry.modId + ".dll", entry.modId + ".pck", entry.pckName + ".dll", entry.pckName + ".pck"}) {
+				paths.add(pathPrefix + requireModRelativePath(sourceRoot, requireModSibling(parent, name)));
+			}
+			modules.add(new ModInstallStore.Module(entry.modId, pathPrefix + requireModRelativePath(sourceRoot, entry.manifestFile), entry.version, paths));
+		}
+		return modules;
+	}
+
+	private List<ModEntry> conflictEntries(List<ModImportConflict> conflicts) {
+		List<ModEntry> entries = new ArrayList<>();
+		Set<String> seen = new LinkedHashSet<>();
+		for (ModImportConflict conflict : conflicts) {
+			for (ModEntry entry : conflict.existingEntries) {
+				if (seen.add(entry.manifestFile.getAbsolutePath())) {
+					entries.add(entry);
+				}
+			}
+		}
+		return entries;
+	}
+
+	private List<ModImportPathConflict> toPathConflicts(List<String> paths) {
+		if (paths.isEmpty()) {
+			return Collections.emptyList();
+		}
+		File modsRoot = getModsRootDir();
+		Map<String, String> ownerLabels = new LinkedHashMap<>();
+		for (ModEntry entry : listInstalledModManifests()) {
+			File parent = entry.manifestFile.getParentFile();
+			String label = entry.displayName + " (" + entry.modId + ")";
+			for (String name : new String[] {entry.manifestFile.getName(), entry.modId + ".json", entry.modId + ".dll", entry.modId + ".pck", entry.pckName + ".dll", entry.pckName + ".pck"}) {
+				ownerLabels.putIfAbsent(getRelativePath(modsRoot, new File(parent, name)), label);
+			}
+		}
+		List<ModImportPathConflict> conflicts = new ArrayList<>();
+		for (String path : paths) {
+			int slash = path.lastIndexOf('/');
+			String fallback = slash < 0 ? "" : path.substring(0, slash);
+			conflicts.add(new ModImportPathConflict(path, ownerLabels.getOrDefault(path, fallback)));
+		}
+		return conflicts;
+	}
+
+	private String formatInstallNotice(List<String> preservedPaths, List<String> untrackedModIds) {
+		List<String> notices = new ArrayList<>();
+		if (!untrackedModIds.isEmpty()) {
+			notices.add(context.getString(R.string.mod_import_legacy_notice, TextUtils.join(", ", untrackedModIds)));
+		}
+		if (!preservedPaths.isEmpty()) {
+			notices.add(context.getString(R.string.mod_import_preserved_notice, TextUtils.join("\n", preservedPaths)));
+		}
+		return TextUtils.join("\n\n", notices);
+	}
+
 
 	public List<ModImportConflict> findCurrentImportConflicts(PreparedModImport preparedImport) {
 		if (preparedImport == null) {
@@ -959,25 +1043,13 @@ public final class ExtraSettingsRepository {
 		return filtered;
 	}
 
-	public List<ModImportPathConflict> findCurrentImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts) {
+	public List<ModImportPathConflict> findCurrentImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts) throws IOException {
 		if (preparedImport == null || preparedImport.stagingRoot == null || !preparedImport.stagingRoot.isDirectory()) {
 			return Collections.emptyList();
 		}
 		return findImportPathConflicts(preparedImport, confirmedIdConflicts);
 	}
 
-	public List<ModImportPathConflict> findCurrentImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts, String rawTargetGroupName) {
-		if (preparedImport == null || preparedImport.stagingRoot == null || !preparedImport.stagingRoot.isDirectory()) {
-			return Collections.emptyList();
-		}
-		File modsRoot = getModsRootDir();
-		List<ModImportPathConflict> conflicts = findImportPathConflicts(preparedImport, confirmedIdConflicts, modsRoot, "");
-		String groupName = sanitizeFileName(normalizeModGroupName(rawTargetGroupName));
-		if (!TextUtils.isEmpty(groupName)) {
-			conflicts.addAll(findImportPathConflicts(preparedImport, confirmedIdConflicts, new File(modsRoot, groupName), groupName + "/"));
-		}
-		return conflicts;
-	}
 
 	private List<ModImportConflict> findImportConflicts(List<ModEntry> incomingEntries) {
 		if (incomingEntries == null || incomingEntries.isEmpty()) {
@@ -999,193 +1071,25 @@ public final class ExtraSettingsRepository {
 		return conflicts;
 	}
 
-	private List<ModImportPathConflict> findImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts) {
-		return findImportPathConflicts(preparedImport, confirmedIdConflicts, getModsRootDir(), "");
+	private List<ModImportPathConflict> findImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts) throws IOException {
+		requirePreparedModImport(preparedImport);
+		ModInstallStore.Review review = new ModInstallStore(context.getFilesDir(), preparedImport.modsRoot).review(
+			preparedImport.stagingRoot, "", toInstallModules(preparedImport.stagingRoot, preparedImport.incomingEntries, ""),
+			toInstallModules(preparedImport.modsRoot, conflictEntries(confirmedIdConflicts), ""), preparedImport.isReplaceTrackedFiles(), false);
+		return toPathConflicts(review.conflictPaths);
 	}
 
-	private List<ModImportPathConflict> findImportPathConflicts(PreparedModImport preparedImport, List<ModImportConflict> confirmedIdConflicts, File targetRoot, String displayPrefix) {
-		try {
-			ensureDirectory(targetRoot);
-		} catch (RuntimeException ignored) {
-		}
-		Set<String> ignoredExistingPaths = collectConfirmedConflictPaths(confirmedIdConflicts);
-		List<ModImportPathConflict> conflicts = new ArrayList<>();
-		Set<String> seenTargets = new LinkedHashSet<>();
-		for (String relativePath : getPreparedImportRelativeFilePaths(preparedImport)) {
-			if (TextUtils.isEmpty(relativePath)) {
-				continue;
-			}
-			File targetFile = resolveRelativeChild(targetRoot, relativePath);
-			if (targetFile == null) {
-				continue;
-			}
-			if (!targetFile.isFile()) {
-				continue;
-			}
-			String canonicalTarget = safeCanonicalPath(targetFile);
-			if (ignoredExistingPaths.contains(canonicalTarget) || !seenTargets.add(canonicalTarget)) {
-				continue;
-			}
-			conflicts.add(new ModImportPathConflict(displayPrefix + relativePath, describeModFileOwner(targetFile)));
-		}
-		return conflicts;
-	}
 
-	private List<String> collectRelativeFilePaths(File root) {
-		List<File> files = new ArrayList<>();
-		collectRegularFiles(root, files);
-		List<String> paths = new ArrayList<>();
-		for (File file : files) {
-			String relativePath = getRelativePath(root, file);
-			if (!TextUtils.isEmpty(relativePath) && !paths.contains(relativePath)) {
-				paths.add(relativePath);
+
+	private static boolean validateModFileNames(JSONObject manifest, File file, boolean staging) throws IOException {
+		for (String key : MOD_FILE_NAME_KEYS) {
+			String name = manifest.optString(key, "").trim();
+			if (!name.isEmpty() && !isSafeModBaseName(name)) {
+				if (staging) throw new IOException("Invalid MOD " + key + " in " + file.getName() + ": " + name);
+				return false;
 			}
 		}
-		paths.sort(String::compareToIgnoreCase);
-		return paths;
-	}
-
-	private List<String> getPreparedImportRelativeFilePaths(PreparedModImport preparedImport) {
-		if (preparedImport == null) {
-			return new ArrayList<>();
-		}
-		if (preparedImport.relativeFilePaths != null && !preparedImport.relativeFilePaths.isEmpty()) {
-			return new ArrayList<>(preparedImport.relativeFilePaths);
-		}
-		return collectRelativeFilePaths(preparedImport.stagingRoot);
-	}
-
-	private Set<String> collectConfirmedConflictPaths(List<ModImportConflict> confirmedIdConflicts) {
-		if (confirmedIdConflicts == null || confirmedIdConflicts.isEmpty()) {
-			return Collections.emptySet();
-		}
-		Set<String> paths = new LinkedHashSet<>();
-		for (ModImportConflict conflict : confirmedIdConflicts) {
-			for (ModEntry existingEntry : conflict.existingEntries) {
-				collectModEntryFiles(existingEntry, paths);
-			}
-		}
-		return paths;
-	}
-
-	private void collectModEntryFiles(ModEntry modEntry, Set<String> targetPaths) {
-		if (modEntry == null || targetPaths == null) {
-			return;
-		}
-		addCanonicalIfFile(targetPaths, modEntry.manifestFile);
-		File parent = modEntry.manifestFile.getParentFile();
-		if (parent == null) {
-			return;
-		}
-		addCanonicalIfFile(targetPaths, new File(parent, modEntry.modId + ".json"));
-		addCanonicalIfFile(targetPaths, new File(parent, modEntry.modId + ".pck"));
-		addCanonicalIfFile(targetPaths, new File(parent, modEntry.modId + ".dll"));
-		if (!modEntry.modId.equals(modEntry.pckName)) {
-			addCanonicalIfFile(targetPaths, new File(parent, modEntry.pckName + ".pck"));
-			addCanonicalIfFile(targetPaths, new File(parent, modEntry.pckName + ".dll"));
-		}
-	}
-
-	private void addCanonicalIfFile(Set<String> paths, File file) {
-		if (file != null && file.isFile()) {
-			paths.add(safeCanonicalPath(file));
-		}
-	}
-
-	private void collectRegularFiles(File root, List<File> files) {
-		if (root == null || !root.exists() || isSymbolicLink(root)) {
-			return;
-		}
-		if (root.isFile()) {
-			files.add(root);
-			return;
-		}
-		File[] children = root.listFiles();
-		if (children == null) {
-			return;
-		}
-		Arrays.sort(children, Comparator.comparing(File::getName, String::compareToIgnoreCase));
-		for (File child : children) {
-			collectRegularFiles(child, files);
-		}
-	}
-
-	private String describeModFileOwner(File targetFile) {
-		File parent = targetFile == null ? null : targetFile.getParentFile();
-		if (parent == null) {
-			return "";
-		}
-		List<ModEntry> entries = new ArrayList<>();
-		collectManifestFiles(getModsRootDir(), parent, entries);
-		String targetName = targetFile.getName();
-		for (ModEntry entry : entries) {
-			if (isKnownModEntryFile(entry, targetFile)) {
-				return entry.displayName + " (" + entry.modId + ")";
-			}
-		}
-		return getRelativePath(getModsRootDir(), parent);
-	}
-
-	private boolean isKnownModEntryFile(ModEntry entry, File targetFile) {
-		if (entry == null || targetFile == null) {
-			return false;
-		}
-		File parent = entry.manifestFile.getParentFile();
-		if (parent == null || !safeCanonicalPath(parent).equals(safeCanonicalPath(targetFile.getParentFile()))) {
-			return false;
-		}
-		String fileName = targetFile.getName();
-		return fileName.equals(entry.manifestFile.getName())
-			|| fileName.equals(entry.modId + ".json")
-			|| fileName.equals(entry.modId + ".pck")
-			|| fileName.equals(entry.modId + ".dll")
-			|| fileName.equals(entry.pckName + ".pck")
-			|| fileName.equals(entry.pckName + ".dll");
-	}
-
-	private String safeCanonicalPath(File file) {
-		try {
-			return file.getCanonicalPath();
-		} catch (IOException ignored) {
-			return file.getAbsolutePath();
-		}
-	}
-
-	private void deleteExistingImportConflicts(List<ModImportConflict> conflicts) throws Exception {
-		if (conflicts == null || conflicts.isEmpty()) {
-			return;
-		}
-		Set<String> deletedManifestPaths = new LinkedHashSet<>();
-		for (ModImportConflict conflict : conflicts) {
-			for (ModEntry existingEntry : conflict.existingEntries) {
-				String canonicalPath = existingEntry.manifestFile.getCanonicalPath();
-				if (deletedManifestPaths.add(canonicalPath)) {
-					deleteMod(existingEntry);
-				}
-			}
-		}
-	}
-
-	private void validateModImportPaths(File stagingRoot) throws IOException {
-		List<File> files = new ArrayList<>();
-		collectRegularFiles(stagingRoot, files);
-		for (File file : files) {
-			if (!file.getName().toLowerCase(Locale.ROOT).endsWith(".json")) {
-				continue;
-			}
-			JSONObject manifest;
-			try {
-				manifest = new JSONObject(readTextFile(file));
-			} catch (JSONException ignored) {
-				continue; // Not every JSON resource is a MOD manifest.
-			}
-			for (String key : MOD_FILE_NAME_KEYS) {
-				String name = manifest.optString(key, "").trim();
-				if (!name.isEmpty() && !isSafeModBaseName(name)) {
-					throw new IOException("Invalid MOD " + key + " in " + file.getName() + ": " + name);
-				}
-			}
-		}
+		return true;
 	}
 
 	private static boolean isSafeModBaseName(String name) {
@@ -1206,128 +1110,107 @@ public final class ExtraSettingsRepository {
 			throw new IOException("Invalid MOD file name: " + name);
 		}
 		File file = new File(parent, name);
-		if (!new File(parent.getCanonicalFile(), name).equals(file.getCanonicalFile())) {
-			throw new IOException("MOD file escapes manifest directory: " + name);
+		int mode = ModInstallStore.modeNoFollow(file);
+		if (mode != 0 && !OsConstants.S_ISREG(mode)) {
+			throw new IOException("Not a regular MOD file: " + file);
 		}
 		return file;
 	}
 
-	private void normalizeRuntimeModAliases(File modsRoot) {
-		List<ModEntry> entries = new ArrayList<>();
-		collectManifestFiles(modsRoot, modsRoot, entries);
+	private List<ModEntry> normalizeRuntimeModAliases(File root, boolean staging) throws IOException {
+		List<ModEntry> entries = scanManifests(root, root, staging ? ScanMode.STAGING : ScanMode.LAUNCH);
+		boolean changed = false;
+		Set<File> recognized = null;
 		for (ModEntry entry : entries) {
-			try {
-				ensureRuntimeModAlias(entry, ".pck");
-				ensureRuntimeModAlias(entry, ".dll");
-				ensureRuntimeModAlias(entry, ".json");
-			} catch (Exception ignored) {
+			if (!entry.modId.equals(entry.pckName)) {
+				changed |= ensurePayloadAlias(entry, ".pck");
+				changed |= ensurePayloadAlias(entry, ".dll");
+			}
+			if (!entry.manifestFile.getName().equals(entry.modId + ".json")) {
+				if (recognized == null) {
+					recognized = new HashSet<>();
+					for (ModEntry parsed : entries) recognized.add(parsed.manifestFile);
+				}
+				File target = requireModSibling(entry.directory(), entry.modId + ".json");
+				if (!target.exists()) {
+					File source = requireModSibling(entry.directory(), entry.manifestFile.getName());
+					try {
+						JSONObject manifest = new JSONObject(readTextFile(source));
+						manifest.put("android_generated_manifest_alias", true);
+						writeTextFile(target, manifest.toString(2));
+					} catch (JSONException e) { throw new IOException("Invalid MOD manifest: " + source, e); }
+					recognized.add(target);
+					changed = true;
+				}
 			}
 		}
+		if (recognized != null) changed |= removeDuplicateAliases(entries, recognized, staging);
+		// Receipts refer to the post-normalization staging filenames. A launch needs no rescan.
+		return staging && changed ? scanManifests(root, root, ScanMode.STAGING) : entries;
+	}
+
+	private boolean removeDuplicateAliases(List<ModEntry> entries, Set<File> recognized, boolean staging) throws IOException {
+		boolean changed = false;
 		for (ModEntry entry : entries) {
+			if (entry.manifestFile.getName().equals(entry.modId + ".json")) continue;
+			File preferred = requireModSibling(entry.directory(), entry.modId + ".json");
+			if (!recognized.contains(preferred) || !preferred.isFile()) continue;
 			try {
-				deleteDuplicateManifestAlias(entry);
-			} catch (Exception ignored) {
-			}
+				JSONObject manifest = new JSONObject(readTextFile(preferred));
+				if (manifest.optBoolean("android_generated_manifest_alias", false)
+					&& entry.modId.equals(readModId(manifest)) && validateModFileNames(manifest, preferred, staging)) {
+					File original = requireModSibling(entry.directory(), entry.manifestFile.getName());
+					if (!original.delete()) throw new IOException("Unable to remove duplicate MOD manifest: " + original);
+					changed = true;
+				}
+			} catch (JSONException ignored) { /* Never delete the original for an unrecognized alias. */ }
 		}
+		return changed;
 	}
 
-	private void deleteDuplicateManifestAlias(ModEntry entry) throws IOException {
-		File parent = entry.manifestFile.getParentFile();
-		if (parent == null) {
-			return;
-		}
-		File preferred = requireModSibling(parent, entry.modId + ".json");
-		File manifest = requireModSibling(parent, entry.manifestFile.getName()).getCanonicalFile();
-		File preferredCanonical = preferred.getCanonicalFile();
-		if (manifest.equals(preferredCanonical) || !preferredCanonical.isFile()) {
-			return;
-		}
-		ModEntry preferredEntry = tryParseModEntry(preferredCanonical);
-		if (preferredEntry != null && entry.modId.equals(preferredEntry.modId) && isGeneratedManifestAlias(preferredEntry.manifestFile)) {
-			deleteIfExists(requireModSibling(parent, entry.manifestFile.getName()));
-		}
-	}
-
-	private void markGeneratedManifestAlias(File manifestFile) {
-		try {
-			JSONObject manifest = new JSONObject(readTextFile(manifestFile));
-			manifest.put("android_generated_manifest_alias", true);
-			writeTextFile(manifestFile, manifest.toString(2));
-		} catch (Exception ignored) {
-		}
-	}
-
-	private boolean isGeneratedManifestAlias(File manifestFile) {
-		try {
-			return new JSONObject(readTextFile(manifestFile)).optBoolean("android_generated_manifest_alias", false);
-		} catch (Exception ignored) {
-			return false;
-		}
-	}
-
-	private void ensureRuntimeModAlias(ModEntry entry, String extension) throws IOException {
-		File parent = entry.manifestFile.getParentFile();
-		if (parent == null) {
-			return;
-		}
-		if (".json".equals(extension)) {
-			File source = requireModSibling(parent, entry.manifestFile.getName());
-			File target = requireModSibling(parent, entry.modId + extension);
-			if (!source.equals(target) && source.isFile() && !target.exists()) {
-				copyRecursively(source, target);
-				markGeneratedManifestAlias(target);
-			}
-			return;
-		}
-		if (entry.modId.equals(entry.pckName)) {
-			return;
-		}
-		File source = requireModSibling(parent, entry.pckName + extension);
-		File target = requireModSibling(parent, entry.modId + extension);
-		if (!source.isFile() || target.exists()) {
-			return;
-		}
+	private boolean ensurePayloadAlias(ModEntry entry, String extension) throws IOException {
+		File source = requireModSibling(entry.directory(), entry.pckName + extension);
+		if (!source.isFile()) return false;
+		File target = requireModSibling(entry.directory(), entry.modId + extension);
+		if (target.exists()) return false;
 		copyRecursively(source, target);
+		return true;
 	}
 
-	public void deleteMod(ModEntry modEntry) throws Exception {
-		File manifestFile = modEntry.manifestFile;
-		File parent = manifestFile.getParentFile();
-		if (!isSafeModBaseName(modEntry.modId) || !isSafeModBaseName(modEntry.pckName)) {
-			throw new IOException("Invalid MOD file name.");
-		}
-		deleteIfExists(requireModSibling(parent, manifestFile.getName()));
-		if (parent != null) {
-			deleteIfExists(requireModSibling(parent, modEntry.modId + ".json"));
-			deleteIfExists(requireModSibling(parent, modEntry.modId + ".pck"));
-			deleteIfExists(requireModSibling(parent, modEntry.modId + ".dll"));
-			if (!modEntry.modId.equals(modEntry.pckName)) {
-				deleteIfExists(requireModSibling(parent, modEntry.pckName + ".pck"));
-				deleteIfExists(requireModSibling(parent, modEntry.pckName + ".dll"));
+	public String deleteMod(ModEntry modEntry) throws Exception {
+		return deleteMods(Collections.singletonList(modEntry));
+	}
+
+	public String deleteMods(List<ModEntry> modEntries) throws Exception {
+		File modsRoot = getModsRootDir().getAbsoluteFile();
+		maintainMods(modsRoot, false);
+		String notice;
+		try (ModInstallStore.Transaction transaction = new ModInstallStore(context.getFilesDir(), modsRoot)
+			.beginRemoval(toInstallModules(modsRoot, modEntries, ""), "")) {
+			transaction.commit();
+			notice = formatInstallNotice(Collections.emptyList(), transaction.untrackedModIds);
+			if (transaction.preservedDirectory != null) {
+				String preserved = context.getString(R.string.mod_remove_preserved_notice, transaction.preservedDirectory.getAbsolutePath());
+				notice = notice.isEmpty() ? preserved : notice + "\n\n" + preserved;
 			}
-			pruneEmptyDirectories(parent, getModsRootDir());
 		}
-		removeModGroupAssignment(modEntry.modId);
+		removeDeletedModSettings(modEntries);
+		return notice;
+	}
+
+	private void removeDeletedModSettings(List<ModEntry> entries) throws Exception {
 		JSONObject settings = loadSettingsJson();
-		removeModEntry(settings, modEntry.modId);
-		removeModEntry(settings, modEntry.pckName);
+		for (ModEntry entry : entries) {
+			removeModGroupAssignment(entry.modId);
+			removeModEntry(settings, entry.modId);
+			removeModEntry(settings, entry.pckName);
+		}
 		saveSettingsJson(settings);
 	}
 
-	public void deleteMods(List<ModEntry> modEntries) throws Exception {
-		for (ModEntry modEntry : modEntries) {
-			deleteMod(modEntry);
-		}
-	}
-
+	/** Always fresh; callers use these entries to identify installed Workshop items for removal. */
 	public List<ModEntry> listInstalledModManifestsUnder(File directory) {
-		List<ModEntry> results = new ArrayList<>();
-		File modsRoot = getModsRootDir();
-		if (directory != null && directory.isDirectory() && isSameOrDescendant(directory, modsRoot)) {
-			collectManifestFiles(modsRoot, directory, results);
-		}
-		results.sort(Comparator.comparing(entry -> entry.relativePath, String::compareToIgnoreCase));
-		return results;
+		return scanInstalledManifests(getModsRootDir(), directory);
 	}
 
 	public File getWorkshopItemInstallDir(String rawGroupName, String publishedFileId) {
@@ -1352,22 +1235,18 @@ public final class ExtraSettingsRepository {
 
 	public void deleteWorkshopItemInstall(String installedRootPath, String publishedFileId, List<ModEntry> modEntries) throws Exception {
 		File installRoot = firstInstalledRootPath(installedRootPath);
-		File modsRoot = getModsRootDir();
-		if (installRoot != null
-			&& installRoot.getName().equals(sanitizeWorkshopPublishedFileId(publishedFileId))
-			&& isSameOrDescendant(installRoot, modsRoot)
-			&& !installRoot.getCanonicalFile().equals(modsRoot.getCanonicalFile())) {
-			deleteRecursively(installRoot);
+		File modsRoot = getModsRootDir().getAbsoluteFile();
+		if (installRoot == null || !installRoot.getName().equals(sanitizeWorkshopPublishedFileId(publishedFileId))) {
+			throw new IOException("Invalid Workshop installation directory.");
 		}
-		JSONObject settings = loadSettingsJson();
-		if (modEntries != null) {
-			for (ModEntry modEntry : modEntries) {
-				removeModGroupAssignment(modEntry.modId);
-				removeModEntry(settings, modEntry.modId);
-				removeModEntry(settings, modEntry.pckName);
-			}
+		maintainMods(modsRoot, false);
+		String directory = requireModRelativePath(modsRoot, installRoot);
+		List<ModEntry> entries = modEntries == null ? Collections.emptyList() : modEntries;
+		try (ModInstallStore.Transaction transaction = new ModInstallStore(context.getFilesDir(), modsRoot)
+			.beginRemoval(toInstallModules(modsRoot, entries, ""), directory)) {
+			transaction.commit();
 		}
-		saveSettingsJson(settings);
+		removeDeletedModSettings(entries);
 	}
 
 	public List<String> listModGroups() {
@@ -1377,12 +1256,16 @@ public final class ExtraSettingsRepository {
 			addVisibleModGroup(groups, groupName, hiddenGroups);
 		}
 		File modsRoot = getModsRootDir();
-		File[] children = modsRoot.listFiles(file -> file.isDirectory() && !file.getName().startsWith(".") && !isSymbolicLink(file) && isModGroupDirectory(file));
-		if (children != null) {
-			for (File child : children) {
-				addVisibleModGroup(groups, child.getName(), hiddenGroups);
+		try {
+			if (isModScanDirectory(modsRoot)) {
+				for (File child : listChildren(modsRoot)) {
+					if (!child.getName().startsWith(".") && OsConstants.S_ISDIR(ModInstallStore.modeNoFollow(child))
+						&& OsConstants.S_ISREG(ModInstallStore.modeNoFollow(new File(child, MOD_GROUP_MARKER_FILE_NAME)))) {
+						addVisibleModGroup(groups, child.getName(), hiddenGroups);
+					}
+				}
 			}
-		}
+		} catch (IOException e) { throw new UncheckedIOException(e); }
 		for (String groupName : loadModGroupAssignments().values()) {
 			addVisibleModGroup(groups, groupName, hiddenGroups);
 		}
@@ -1780,10 +1663,6 @@ public final class ExtraSettingsRepository {
 		}
 	}
 
-	private boolean isModGroupDirectory(File directory) {
-		return new File(directory, MOD_GROUP_MARKER_FILE_NAME).isFile();
-	}
-
 	private String normalizeModGroupName(String rawGroupName) {
 		if (rawGroupName == null) {
 			return "";
@@ -1874,11 +1753,29 @@ public final class ExtraSettingsRepository {
 	}
 
 	public List<ModEntry> listInstalledModManifests() {
-		List<ModEntry> results = new ArrayList<>();
-		File modsRoot = getModsRootDir();
-		collectManifestFiles(modsRoot, modsRoot, results);
-		results.sort(Comparator.comparing(entry -> entry.relativePath, String::compareToIgnoreCase));
-		return results;
+		File root = getModsRootDir();
+		return scanInstalledManifests(root, root);
+	}
+
+	/** Blocking display-only read; share immutable manifest data, never settings or group state. */
+	public List<ModEntry> listInstalledModManifestsForDisplay() {
+		File root = getModsRootDir();
+		try {
+			// Check the requested path, not just the resolved cache key. Do not return another
+			// root's cached data through a symlink inside the application files directory.
+			if (!isModScanDirectory(root)) return Collections.emptyList();
+			return ModManifestCache.get(root, () -> scanManifests(root, root, ScanMode.INSTALLED));
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		}
+	}
+
+	private List<ModEntry> scanInstalledManifests(File root, File directory) {
+		try {
+			return scanManifests(root, directory, ScanMode.INSTALLED);
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		}
 	}
 
 	public int getEnabledModCount(JSONObject settings, List<ModEntry> entries) throws JSONException {
@@ -1896,6 +1793,14 @@ public final class ExtraSettingsRepository {
 	}
 
 	public ModProfileState loadModProfileState(JSONObject settings, List<ModEntry> installedMods) throws Exception {
+		return loadModProfileState(settings, installedMods, true);
+	}
+
+	public ModProfileState loadModProfileStateForDisplay(JSONObject settings, List<ModEntry> installedMods) throws Exception {
+		return loadModProfileState(settings, installedMods, false);
+	}
+
+	private ModProfileState loadModProfileState(JSONObject settings, List<ModEntry> installedMods, boolean persist) throws Exception {
 		Set<String> installedIds = new LinkedHashSet<>();
 		Set<String> enabledIds = new LinkedHashSet<>();
 		for (ModEntry entry : installedMods) {
@@ -1925,7 +1830,7 @@ public final class ExtraSettingsRepository {
 		if (findModProfile(sanitizedProfiles, activeId) == null) {
 			activeId = sanitizedProfiles.get(0).id;
 		}
-		persistModProfiles(sanitizedProfiles, activeId);
+		if (persist) persistModProfiles(sanitizedProfiles, activeId);
 		return new ModProfileState(sanitizedProfiles, activeId);
 	}
 
@@ -2066,7 +1971,7 @@ public final class ExtraSettingsRepository {
 		long totalBytes = directorySize(dataRoot);
 		return new FullDataStatus(
 			dataRoot,
-			listInstalledModManifests().size(),
+			listInstalledModManifestsForDisplay().size(),
 			totalBytes,
 			formatByteCount(totalBytes)
 		);
@@ -2345,51 +2250,118 @@ public final class ExtraSettingsRepository {
 		modSettings.put("disabled_mods", newDisabledMods);
 	}
 
-	private void collectManifestFiles(File directory, List<ModEntry> results) {
-		File root = getModsRootDir();
-		collectManifestFiles(root, directory, results);
+	// Only the Android app boundary may use a system path alias (/data/user/0 vs /data/data).
+	// Validate every component of an arbitrary Workshop subtree before entering it directly.
+	private boolean isModScanDirectory(File directory) throws IOException {
+		File boundary = context.getFilesDir().getAbsoluteFile().getParentFile();
+		if (boundary == null || directory == null) return false;
+		return isDirectoryBelow(boundary, directory.getAbsoluteFile())
+			|| isDirectoryBelow(boundary.getCanonicalFile(), directory.getAbsoluteFile());
 	}
 
-	private void collectManifestFiles(File rootDirectory, File directory, List<ModEntry> results) {
-		if (directory == null || !directory.isDirectory() || isSymbolicLink(directory)) {
-			return;
+	private static boolean isDirectoryBelow(File boundary, File directory) throws IOException {
+		if (!directory.getPath().startsWith(boundary.getPath() + File.separator)) return false;
+		ArrayDeque<File> chain = new ArrayDeque<>();
+		for (File part = directory; !part.equals(boundary); part = part.getParentFile()) chain.push(part);
+		while (!chain.isEmpty()) {
+			File part = chain.pop();
+			if (".".equals(part.getName()) || "..".equals(part.getName())
+				|| !OsConstants.S_ISDIR(ModInstallStore.modeNoFollow(part))) return false;
 		}
-		File[] files = directory.listFiles();
-		if (files == null) {
-			return;
+		return true;
+	}
+
+	private enum ScanMode { INSTALLED, STAGING, LAUNCH, RECOVER_ONLY }
+
+	private List<ModEntry> scanManifests(File root, File directory, ScanMode purpose) throws IOException {
+		boolean staging = purpose == ScanMode.STAGING;
+		List<ModEntry> results = new ArrayList<>();
+		if (!isModScanDirectory(directory)) {
+			if (purpose != ScanMode.INSTALLED) throw new IOException("Unsafe or missing MOD directory: " + directory);
+			return results;
 		}
-		for (File file : files) {
-			if (isSymbolicLink(file)) {
-				continue;
+		if (!directory.equals(root)) {
+			// A persisted subtree can use the other Android spelling. Rebase only *after*
+			// checking for links all the way to the trusted boundary, never canonicalize to enter one.
+			if (!isModScanDirectory(root)) return results;
+			String rootPath = root.getCanonicalPath();
+			String path = directory.getCanonicalPath();
+			if (path.equals(rootPath)) directory = root;
+			else if (path.startsWith(rootPath + File.separator)) directory = new File(root, path.substring(rootPath.length() + 1));
+			else return results;
+			for (File part = directory; !part.equals(root); part = part.getParentFile()) {
+				if (isLegacyTransactionDirectory(part.getName())) return results;
 			}
-			if (file.isDirectory()) {
-				collectManifestFiles(rootDirectory, file, results);
-			} else if (file.getName().toLowerCase(Locale.ROOT).endsWith(".json")) {
-				ModEntry modEntry = tryParseModEntry(rootDirectory, file);
-				if (modEntry != null) {
-					results.add(modEntry);
-				}
+		}
+		ArrayDeque<File> pending = new ArrayDeque<>();
+		pending.push(directory);
+		while (!pending.isEmpty()) {
+			File current = pending.pop();
+			List<File> json = Collections.emptyList();
+			Set<String> payloads = Collections.emptySet();
+			String firstPayload = "";
+			for (File child : listChildren(current)) {
+				int mode = ModInstallStore.modeNoFollow(child);
+				String name = child.getName();
+				if (OsConstants.S_ISDIR(mode)) {
+					if (isLegacyTransactionDirectory(name)) {
+						if (staging) throw new IOException("Reserved MOD transaction directory: " + child);
+						if (purpose != ScanMode.INSTALLED) {
+							File restored = recoverWorkshopTransaction(child);
+							if (restored != null) pending.push(restored);
+						}
+					} else {
+						pending.push(child);
+					}
+				} else if (OsConstants.S_ISREG(mode)) {
+					if (purpose == ScanMode.RECOVER_ONLY) continue;
+					if (hasExtension(name, ".json")) {
+						if (json.isEmpty()) json = new ArrayList<>();
+						json.add(child);
+					} else if (hasExtension(name, ".pck") || hasExtension(name, ".dll")) {
+						if (payloads.isEmpty()) payloads = new HashSet<>();
+						payloads.add(name);
+						if (firstPayload.isEmpty() || name.compareToIgnoreCase(firstPayload) < 0) firstPayload = name;
+					}
+				} else if (staging || mode == 0) {
+					throw new IOException("Missing or unsupported MOD file: " + child);
+				} // Symlinks (even dangling ones) are neither directories nor MOD files.
+			}
+			String fallback = stripExtension(firstPayload);
+			for (File file : json) {
+				ModEntry entry = tryParseModEntry(root, file, payloads, fallback, staging);
+				if (entry != null) results.add(entry);
 			}
 		}
+		if (purpose == ScanMode.INSTALLED) results.sort(Comparator.comparing(entry -> entry.relativePath, String::compareToIgnoreCase));
+		return results;
 	}
 
-	private ModEntry tryParseModEntry(File manifestFile) {
-		return tryParseModEntry(getModsRootDir(), manifestFile);
+	private static File[] listChildren(File dir) throws IOException {
+		File[] children = dir.listFiles();
+		if (children == null) throw new IOException("Unable to list directory: " + dir);
+		return children;
 	}
 
-	private ModEntry tryParseModEntry(File rootDirectory, File manifestFile) {
+	private static boolean hasExtension(String name, String extension) {
+		return name.regionMatches(true, name.length() - extension.length(), extension, 0, extension.length());
+	}
+
+	private String readModId(JSONObject manifest) {
+		return firstNonEmpty(manifest.optString("id", ""), manifest.optString("mod_id", ""),
+			manifest.optString("modId", ""), manifest.optString("ID", ""));
+	}
+
+	private ModEntry tryParseModEntry(File rootDirectory, File manifestFile, Set<String> payloads,
+		String fallbackPayload, boolean staging) throws IOException {
 		try {
 			String content = readTextFile(manifestFile);
 			if (TextUtils.isEmpty(content)) {
 				return null;
 			}
 			JSONObject manifest = new JSONObject(content);
-			String modId = firstNonEmpty(
-				manifest.optString("id", ""),
-				manifest.optString("mod_id", ""),
-				manifest.optString("modId", ""),
-				manifest.optString("ID", "")
-			).trim();
+			if (!validateModFileNames(manifest, manifestFile, staging)) return null;
+			String modId = readModId(manifest);
 			if (!isSafeModBaseName(modId)) {
 				return null;
 			}
@@ -2397,7 +2369,7 @@ public final class ExtraSettingsRepository {
 				manifest.optString("pck_name", ""),
 				manifest.optString("pckName", ""),
 				manifest.optString("PckName", ""),
-				findPayloadBaseName(manifestFile.getParentFile()),
+				fallbackPayload,
 				modId
 			).trim();
 			if (!isSafeModBaseName(pckName)) {
@@ -2420,10 +2392,9 @@ public final class ExtraSettingsRepository {
 				? manifest.optBoolean("has_dll", false)
 				: manifest.optBoolean("hasDll", false);
 			List<ModDependency> dependencies = readDependencies(manifest);
-			File parent = manifestFile.getParentFile();
 			// Game loads <modId>.pck / <modId>.dll; also accept pckName for loosely packaged MODs.
-			boolean hasPck = hasExactSibling(parent, modId, ".pck") || hasExactSibling(parent, pckName, ".pck");
-			boolean hasDll = hasExactSibling(parent, modId, ".dll") || hasExactSibling(parent, pckName, ".dll");
+			boolean hasPck = payloads.contains(modId + ".pck") || payloads.contains(pckName + ".pck");
+			boolean hasDll = payloads.contains(modId + ".dll") || payloads.contains(pckName + ".dll");
 			return new ModEntry(
 				manifestFile,
 				modId,
@@ -2441,24 +2412,9 @@ public final class ExtraSettingsRepository {
 				hasPck,
 				hasDll
 			);
-		} catch (Exception ignored) {
+		} catch (JSONException ignored) { // Other JSON resources are not manifests.
 			return null;
 		}
-	}
-
-	private String findPayloadBaseName(File parent) {
-		if (parent == null || !parent.isDirectory()) {
-			return "";
-		}
-		File[] files = parent.listFiles((dir, name) -> {
-			String lower = name.toLowerCase(Locale.ROOT);
-			return lower.endsWith(".pck") || lower.endsWith(".dll");
-		});
-		if (files == null || files.length == 0) {
-			return "";
-		}
-		Arrays.sort(files, Comparator.comparing(File::getName, String::compareToIgnoreCase));
-		return stripExtension(files[0].getName());
 	}
 
 	private String stripExtension(String fileName) {
@@ -2467,28 +2423,6 @@ public final class ExtraSettingsRepository {
 		}
 		int dot = fileName.lastIndexOf('.');
 		return dot > 0 ? fileName.substring(0, dot) : fileName;
-	}
-
-	private boolean hasSibling(File parent, String modId, String extension) {
-		if (parent == null || !parent.isDirectory() || TextUtils.isEmpty(modId)) {
-			return false;
-		}
-		if (hasExactSibling(parent, modId, extension)) {
-			return true;
-		}
-		File[] files = parent.listFiles((dir, name) -> name.toLowerCase(Locale.ROOT).endsWith(extension));
-		return files != null && files.length > 0;
-	}
-
-	private boolean hasExactSibling(File parent, String baseName, String extension) {
-		if (parent == null || !parent.isDirectory() || TextUtils.isEmpty(baseName) || TextUtils.isEmpty(extension)) {
-			return false;
-		}
-		try {
-			return requireModSibling(parent, baseName + extension).isFile();
-		} catch (IOException ignored) {
-			return false;
-		}
 	}
 
 	private String readAuthors(JSONObject manifest) {
@@ -2656,22 +2590,18 @@ public final class ExtraSettingsRepository {
 	private void zipDirectoryRecursive(File rootDirectory, File currentFile, ZipOutputStream outputStream, String entryPrefix) throws IOException {
 		String normalizedPrefix = normalizeZipEntryPrefix(entryPrefix);
 		String currentRelativePath = getRelativePath(rootDirectory, currentFile);
-		if (currentFile.isDirectory() && !currentRelativePath.isEmpty()) {
+		if (!currentRelativePath.isEmpty()) {
 			outputStream.putNextEntry(new ZipEntry(normalizedPrefix + currentRelativePath + "/"));
 			outputStream.closeEntry();
 		}
-		File[] children = currentFile.listFiles();
-		if (children == null || children.length == 0) {
-			return;
-		}
-		for (File child : children) {
-			if (isSymbolicLink(child)) {
-				continue;
-			}
-			if (child.isDirectory()) {
+		for (File child : listChildren(currentFile)) {
+			int mode = ModInstallStore.modeNoFollow(child);
+			if (OsConstants.S_ISLNK(mode)) continue;
+			if (OsConstants.S_ISDIR(mode)) {
 				zipDirectoryRecursive(rootDirectory, child, outputStream, normalizedPrefix);
 				continue;
 			}
+			if (!OsConstants.S_ISREG(mode)) throw new IOException("Not a regular backup file: " + child);
 			String relativePath = getRelativePath(rootDirectory, child);
 			outputStream.putNextEntry(new ZipEntry(normalizedPrefix + relativePath));
 			try (InputStream inputStream = new BufferedInputStream(new FileInputStream(child))) {
@@ -2700,6 +2630,14 @@ public final class ExtraSettingsRepository {
 		byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
 		outputStream.write(bytes, 0, bytes.length);
 		outputStream.closeEntry();
+	}
+
+	private void extractArchiveFile(File sourceFile, File targetDirectory) throws Exception {
+		ArchiveFormatDetector.Format format = ArchiveFormatDetector.detect(sourceFile);
+		if (format == ArchiveFormatDetector.Format.UNKNOWN) {
+			throw new ArchiveExtractor.UnsupportedArchiveException("Unsupported or unrecognized archive format.");
+		}
+		ArchiveExtractor.extract(sourceFile, targetDirectory, null, null);
 	}
 
 	private void unzipIntoDirectory(Uri uri, File targetDirectory) throws Exception {
@@ -2846,19 +2784,19 @@ public final class ExtraSettingsRepository {
 	}
 
 	private void copyRecursively(File source, File target) throws IOException {
-		if (isSymbolicLink(source)) {
-			return;
-		}
-		if (source.isDirectory()) {
+		int sourceMode = ModInstallStore.modeNoFollow(source);
+		if (OsConstants.S_ISLNK(sourceMode)) return;
+		int targetMode = ModInstallStore.modeNoFollow(target);
+		if (OsConstants.S_ISDIR(sourceMode)) {
+			if (targetMode != 0 && !OsConstants.S_ISDIR(targetMode)) throw new IOException("Unsafe copy destination: " + target);
 			ensureDirectory(target);
-			File[] children = source.listFiles();
-			if (children == null || children.length == 0) {
-				return;
-			}
-			for (File child : children) {
+			for (File child : listChildren(source)) {
 				copyRecursively(child, new File(target, child.getName()));
 			}
 			return;
+		}
+		if (!OsConstants.S_ISREG(sourceMode) || (targetMode != 0 && !OsConstants.S_ISREG(targetMode))) {
+			throw new IOException("Not a regular file copy: " + source + " -> " + target);
 		}
 		File parent = target.getParentFile();
 		if (parent != null) {
@@ -2872,22 +2810,14 @@ public final class ExtraSettingsRepository {
 
 	private void copyDirectoryContents(File sourceDirectory, File targetDirectory) throws IOException {
 		ensureDirectory(targetDirectory);
-		File[] children = sourceDirectory.listFiles();
-		if (children == null) {
-			return;
-		}
-		for (File child : children) {
+		for (File child : listChildren(sourceDirectory)) {
 			copyRecursively(child, new File(targetDirectory, child.getName()));
 		}
 	}
 
 	private void copyDirectoryContentsForModImport(File sourceDirectory, File targetDirectory) throws IOException {
 		ensureDirectory(targetDirectory);
-		File[] children = sourceDirectory.listFiles();
-		if (children == null) {
-			return;
-		}
-		for (File child : children) {
+		for (File child : listChildren(sourceDirectory)) {
 			if (isWorkshopDownloadSupportFile(child)) {
 				continue;
 			}
@@ -2895,12 +2825,13 @@ public final class ExtraSettingsRepository {
 		}
 	}
 
-	private File findSingleImportZip(File sourceDirectory) {
-		File[] children = sourceDirectory == null ? null : sourceDirectory.listFiles(file -> !isWorkshopDownloadSupportFile(file));
-		if (children == null || children.length != 1 || !children[0].isFile()) {
+	private File findSingleImportArchive(File sourceDirectory) throws IOException {
+		File[] children = sourceDirectory.listFiles(file -> !isWorkshopDownloadSupportFile(file));
+		if (children == null) throw new IOException("Unable to list download directory: " + sourceDirectory);
+		if (children.length != 1 || !OsConstants.S_ISREG(ModInstallStore.modeNoFollow(children[0]))) {
 			return null;
 		}
-		return isZipFile(children[0]) ? children[0] : null;
+		return ArchiveExtractor.isArchive(children[0]) ? children[0] : null;
 	}
 
 	private boolean isWorkshopDownloadSupportFile(File file) {
@@ -2918,39 +2849,34 @@ public final class ExtraSettingsRepository {
 	}
 
 	public void deleteRecursively(File file) {
-		if (file == null || !file.exists()) {
-			return;
-		}
-		if (isSymbolicLink(file)) {
-			deleteIfExists(file);
-			return;
-		}
-		if (file.isDirectory()) {
-			File[] children = file.listFiles();
-			if (children != null) {
-				for (File child : children) {
-					deleteRecursively(child);
-				}
-			}
-		}
-		if (!file.delete() && file.exists()) {
-			throw new RuntimeException("Unable to delete: " + file.getAbsolutePath());
+		if (file == null) return;
+		try {
+			deleteTreeNoFollow(file);
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
 		}
 	}
 
-	private void deleteChildren(File directory) {
+	/** Caller supplies a trusted parent; unlink symlink entries, never their destinations. */
+	static void deleteTreeNoFollow(File file) throws IOException {
+		int mode = ModInstallStore.modeNoFollow(file);
+		if (mode == 0) return;
+		if (OsConstants.S_ISDIR(mode)) {
+			for (File child : listChildren(file)) deleteTreeNoFollow(child);
+		}
+		// For links (including dangling links), delete only the directory entry itself.
+		if (!file.delete()) throw new IOException("Unable to delete: " + file);
+	}
+
+	private void deleteChildren(File directory) throws IOException {
 		deleteChildren(directory, null);
 	}
 
-	private void deleteChildren(File directory, File except) {
-		if (directory == null || !directory.isDirectory()) {
-			return;
-		}
-		File[] children = directory.listFiles();
-		if (children == null) {
-			return;
-		}
-		for (File child : children) {
+	private void deleteChildren(File directory, File except) throws IOException {
+		int mode = ModInstallStore.modeNoFollow(directory);
+		if (mode == 0) return;
+		if (!OsConstants.S_ISDIR(mode)) throw new IOException("Not a restore directory: " + directory);
+		for (File child : listChildren(directory)) {
 			if (isSymbolicLink(child)) {
 				continue;
 			}
@@ -2961,48 +2887,36 @@ public final class ExtraSettingsRepository {
 				deleteChildren(child, except);
 				continue;
 			}
-			deleteRecursively(child);
+			deleteTreeNoFollow(child);
 		}
 	}
 
-	private void recoverWorkshopInstallTransactions(File root) {
-		if (root == null || !root.isDirectory() || isSymbolicLink(root)) {
-			return;
-		}
-		File[] children = root.listFiles();
-		if (children == null) {
-			return;
-		}
-		for (File child : children) {
-			if (child == null || !child.isDirectory() || isSymbolicLink(child)) {
-				continue;
+	private static int legacyMarker(String name, String marker) {
+		if (!name.startsWith(".")) return -1;
+		int at = name.lastIndexOf(marker);
+		return at > 1 && at + marker.length() < name.length()
+			&& isSafeModBaseName(name.substring(1, at)) ? at : -1;
+	}
+
+	private static boolean isLegacyTransactionDirectory(String name) {
+		return legacyMarker(name, ".backup-") >= 0 || legacyMarker(name, ".incoming-") >= 0;
+	}
+
+	/** Called under the root lease for a real transaction directory; visit any restored item in this same walk. */
+	private static File recoverWorkshopTransaction(File child) throws IOException {
+		String name = child.getName();
+		int backup = legacyMarker(name, ".backup-");
+		if (backup >= 0) {
+			File target = new File(child.getParentFile(), name.substring(1, backup));
+			int targetMode = ModInstallStore.modeNoFollow(target);
+			if (targetMode == 0) {
+				if (!child.renameTo(target)) throw new IOException("Unable to restore Workshop backup: " + child);
+				return target;
 			}
-			String name = child.getName();
-			int marker = name.indexOf(".backup-");
-			if (name.startsWith(".") && marker > 1) {
-				File target = new File(child.getParentFile(), name.substring(1, marker));
-				if (target.exists()) {
-					deleteRecursively(child);
-				} else {
-					child.renameTo(target);
-				}
-			}
+			if (!OsConstants.S_ISDIR(targetMode)) throw new IOException("Keeping Workshop backup; unexpected target: " + target);
 		}
-		children = root.listFiles();
-		if (children == null) {
-			return;
-		}
-		for (File child : children) {
-			if (child == null || !child.isDirectory() || isSymbolicLink(child)) {
-				continue;
-			}
-			String name = child.getName();
-			if (name.startsWith(".") && name.contains(".incoming-")) {
-				deleteRecursively(child);
-			} else if (!name.startsWith(".")) {
-				recoverWorkshopInstallTransactions(child);
-			}
-		}
+		deleteTreeNoFollow(child);
+		return null;
 	}
 
 	private boolean isSameOrDescendant(File file, File possibleAncestor) {
@@ -3013,48 +2927,20 @@ public final class ExtraSettingsRepository {
 			String filePath = file.getCanonicalPath();
 			String ancestorPath = possibleAncestor.getCanonicalPath();
 			return filePath.equals(ancestorPath) || filePath.startsWith(ancestorPath + File.separator);
-		} catch (IOException ignored) {
-			String filePath = file.getAbsolutePath();
-			String ancestorPath = possibleAncestor.getAbsolutePath();
-			return filePath.equals(ancestorPath) || filePath.startsWith(ancestorPath + File.separator);
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
 		}
 	}
 
 	private boolean isSymbolicLink(File file) {
 		try {
-			File fileInCanonicalParent;
-			File parent = file.getParentFile();
-			if (parent == null) {
-				fileInCanonicalParent = file;
-			} else {
-				fileInCanonicalParent = new File(parent.getCanonicalFile(), file.getName());
-			}
-			return !fileInCanonicalParent.getCanonicalFile().equals(fileInCanonicalParent.getAbsoluteFile());
-		} catch (IOException ignored) {
-			return false;
+			return OsConstants.S_ISLNK(ModInstallStore.modeNoFollow(file));
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
 		}
 	}
 
-	private void deleteIfExists(File file) {
-		if (file != null && file.exists() && !file.delete()) {
-			throw new RuntimeException("Unable to delete: " + file.getAbsolutePath());
-		}
-	}
 
-	private void pruneEmptyDirectories(File directory, File stopDirectory) {
-		File current = directory;
-		while (current != null && !current.equals(stopDirectory)) {
-			String[] children = current.list();
-			if (children != null && children.length == 0) {
-				if (!current.delete()) {
-					break;
-				}
-				current = current.getParentFile();
-				continue;
-			}
-			break;
-		}
-	}
 
 	public void ensureDirectory(File directory) {
 		if (directory.isDirectory()) {
@@ -3113,22 +2999,6 @@ public final class ExtraSettingsRepository {
 		return file.getName();
 	}
 
-	private File resolveRelativeChild(File root, String relativePath) {
-		if (root == null || TextUtils.isEmpty(relativePath)) {
-			return null;
-		}
-		try {
-			File rootCanonical = root.getCanonicalFile();
-			File child = new File(rootCanonical, relativePath.replace('/', File.separatorChar)).getCanonicalFile();
-			String rootPath = rootCanonical.getAbsolutePath();
-			String childPath = child.getAbsolutePath();
-			if (childPath.equals(rootPath) || childPath.startsWith(rootPath + File.separator)) {
-				return child;
-			}
-		} catch (IOException ignored) {
-		}
-		return null;
-	}
 
 	private long directorySize(File file) {
 		return DirectoryStatsCalculator.calculate(file).totalBytes;
@@ -3247,15 +3117,17 @@ public final class ExtraSettingsRepository {
 
 	public static final class WorkshopModImportResult {
 		public final File installRoot;
-		public final File backupRoot;
 		public final List<ModEntry> installedEntries;
 		public final String importedName;
+		public final String fileNotice;
+		private final ModInstallStore.Transaction transaction;
 
-		WorkshopModImportResult(File installRoot, List<ModEntry> installedEntries, String importedName, File backupRoot) {
+		WorkshopModImportResult(File installRoot, List<ModEntry> installedEntries, String importedName, ModInstallStore.Transaction transaction, String fileNotice) {
 			this.installRoot = installRoot;
-			this.backupRoot = backupRoot;
+			this.transaction = transaction;
 			this.installedEntries = Collections.unmodifiableList(new ArrayList<>(installedEntries));
 			this.importedName = importedName == null ? "" : importedName;
+			this.fileNotice = fileNotice;
 		}
 	}
 
@@ -3264,18 +3136,31 @@ public final class ExtraSettingsRepository {
 		public final String displayName;
 		public final String normalizedName;
 		public final List<ModEntry> incomingEntries;
-		public final List<ModImportConflict> conflicts;
-		public final List<ModImportPathConflict> pathConflicts;
-		public final List<String> relativeFilePaths;
+		public final boolean fullPackage;
+		private final File modsRoot;
+		private boolean replaceTrackedFiles;
+		private String fileNotice = "";
 
-		PreparedModImport(File stagingRoot, String displayName, String normalizedName, List<ModEntry> incomingEntries, List<ModImportConflict> conflicts, List<ModImportPathConflict> pathConflicts, List<String> relativeFilePaths) {
+		PreparedModImport(File stagingRoot, String displayName, String normalizedName, List<ModEntry> incomingEntries, File modsRoot, boolean fullPackage) {
 			this.stagingRoot = stagingRoot;
 			this.displayName = displayName == null ? normalizedName : displayName;
 			this.normalizedName = normalizedName;
 			this.incomingEntries = Collections.unmodifiableList(new ArrayList<>(incomingEntries));
-			this.conflicts = Collections.unmodifiableList(new ArrayList<>(conflicts));
-			this.pathConflicts = Collections.unmodifiableList(new ArrayList<>(pathConflicts));
-			this.relativeFilePaths = Collections.unmodifiableList(new ArrayList<>(relativeFilePaths));
+			this.modsRoot = modsRoot;
+			this.fullPackage = fullPackage;
+			this.replaceTrackedFiles = fullPackage;
+		}
+
+		public boolean isReplaceTrackedFiles() {
+			return replaceTrackedFiles;
+		}
+
+		public void setReplaceTrackedFiles(boolean replaceTrackedFiles) {
+			this.replaceTrackedFiles = fullPackage && replaceTrackedFiles;
+		}
+
+		public String getFileNotice() {
+			return fileNotice;
 		}
 	}
 

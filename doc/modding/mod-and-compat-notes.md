@@ -40,6 +40,8 @@ mod_manifest.json
 
 并添加 `android_generated_manifest_alias=true`，必要时删除重复的 `mod_manifest.json`。
 
+需要直接打开游戏主 PCK 的 MOD，可以从 `OS.GetCmdlineArgs()` 查找以 `--main-pack=` 开头的参数，取前缀后的完整路径。该路径指向当前启动配置的游戏本体；不要从 `OS.GetExecutablePath()` 推算，也不要把 PCK 所在目录当作 MOD 根目录。
+
 ### 2.1 原生用户目录与 MOD 自有配置
 
 启动器在 `Sts2Application.onCreate()`、Godot/Mono 启动之前，通过 `AndroidRuntimeEnvironment` 将原生进程环境变量 `HOME` 设为应用私有 `<files>`，先创建并写探测 `<files>/.config/`；现有 `TMPDIR` / `TMP` / `TEMP` 继续指向 `<files>/tmp/`。HOME 与 temp 分别初始化，HOME 失败不会阻止 temp 配置，后续启动准备或 Godot Activity 入口可重试未完成的部分。成功配置在同一进程内复用，不跟随启动配置切换。
@@ -67,11 +69,34 @@ MOD 卡片默认折叠，只显示左侧拖拽手柄、名称、版本/作者和
 - 分组拖拽的落点始终使用全局分组序号；列表前方 header 被 RecyclerView 回收后，屏内 ghost 与最终落地位置仍对应同一组。
 - “区间选择”按当前实际显示的 MOD 行及手工排序计算，跳过 header、ghost 和折叠组内容；既有显式隐藏选择保留，但不作为视觉区间端点。全选/反选仍保留原先包含折叠组内已过滤条目的范围。
 
-导入 MOD 时，Android shell 会先把选择的 zip/文件解包到 cache staging 目录并解析 manifest。如果发现新导入 manifest 的 `id` 与已安装 MOD 相同，会弹出冲突 Dialog，说明“连体现象”：界面可能显示两个项目，但任何一个开关都会按同 ID 同时影响两个。Dialog 会用信息卡分别展示原 MOD 和新 MOD，用户可选择保留原 MOD（丢弃本次 staging）或使用新 MOD（删除同 ID 原 MOD 后提交 staging）。该规则同样服务 Nexus 下载导入路径，避免同 ID manifest 在 `<files>/mods` 或隔离 MOD 根中长期并存。
+导入 MOD 时，Android shell 会先把选择的归档/文件解包到 cache staging 目录并解析 manifest。如果新 manifest 的 `id` 与已安装 MOD 相同，会弹出冲突 Dialog，分别展示原 MOD 和新 MOD，用户可保留原 MOD（丢弃本次 staging）或使用新 MOD。完整归档/目录默认按下述安装记录安全更新；本地/Nexus 的同 ID Dialog 可取消“完整更新”勾选，改为补丁式覆盖。更新保留单个 MOD 的启用状态、分组、备注和顺序，不再通过卸载再安装来替换文件。
 
-同 ID 冲突处理后，普通本地/Nexus 导入流程还会按 staging 到当前 MOD 根目录的实际相对路径预检文件覆盖。如果新导入内容会写入已经存在的 `.dll` / `.pck` / `.json` 或其它资源文件，且这些文件不属于用户刚确认替换的同 ID 旧 MOD，会再次弹出“文件覆盖”警告，列出会被覆盖的相对路径和可推断的现有归属；默认取消/保留已安装文件，只有用户明确选择替换时才继续。底层普通提交接口默认不允许未确认的路径覆盖，避免把 A MOD 的 DLL/PCK 静默替换成 B MOD 的文件；创意工坊导入则固定提交到对应 `published_file_id` item 目录，更新同一 item 时整体替换该目录。
+普通本地/Nexus 导入还会按 staging 到当前 MOD 根的实际相对路径预检覆盖。只有未被修改、且完全属于本次替换 MOD 的已记录文件，或无记录旧 MOD 的已知主文件，才可随同 ID 确认一起替换；修改过的文件、其他 MOD 或共享文件仍要求单独的“文件覆盖”确认。默认取消/保留已安装文件，提交时再次校验。ID/路径检查与文件哈希在后台执行，批量导入逐项重查，不复用前一项提交前的冲突快照。Workshop 仍以对应分支的 `published_file_id` item 目录为整目录替换边界。
+
+### 3.1 安装记录、完整更新与卸载
+
+`ModInstallStore` 将安装记录保存在 `<files>/launcher/mod-installs/<scope_sha256>/`，不放进会被游戏扫描的 MOD 目录。scope 是相对于 `<files>` 的实际 MOD 根目录；全局 MOD 共用一份记录，各隔离 profile 分开。记录包含 manifest 身份/版本、实际文件相对路径、长度、SHA-256 和归属集合，包含导入时生成的 manifest/DLL/PCK 别名。
+
+- **完整更新**：删除仅属于本次替换 MOD、内容仍与记录一致、且新包不再提供的旧文件，包括辅助 DLL、资源与旧目录中的文件；仅裁剪空目录，不推断整个现有父目录都属于该 MOD。
+- **补丁导入**：单独 DLL/文件或关闭“完整更新”的包仅覆盖，不因新包缺少某文件就删除它；已记录文件被补丁覆盖后保留归属并刷新哈希，后续完整更新/卸载仍能处理它。
+- **多 MOD 包**：主文件精确归属对应 MOD，辅助文件优先归属最近的 manifest 所在目录，无法唯一判断的路径记录为共享。更新/卸载一个 MOD 不删除其他 MOD 仍持有的共享文件；明确确认跨 MOD 覆盖时转交该路径归属，旧 MOD 不能随后将其误删。
+- **本地修改与未知文件**：更新时保留新包未提供的已修改旧文件并提示；未知/运行时生成文件不自动纳管或删除。卸载已记录但被修改的文件时，先在该 scope 的 `preserved/<uuid>/` 下持久备份，再从 MOD 目录移除，提示会给出备份位置。
+- **升级前已有的 MOD**：没有记录时只处理 manifest、`id` / `pck_name` 对应 DLL/PCK 等已知主文件，并提示无法推断旧辅助文件。首次更新不会凭目录位置清空历史文件；有历史残留时仍需手工确认清理。新导入内容从本次开始建立记录。
+- **Workshop**：整 item 替换继续移除 item 内旧内容（包括没有记录的内容）；同 ID 安装位于 item 外时，按普通完整更新规则清理已记录旧文件。item 目录与目录外清理共用文件/安装记录回滚事务，不退化为逐文件叠加。
+- **中断与安全边界**：文件和安装记录由独占锁及写前回滚日志保护；未提交的事务在后续恢复时还原，已提交事务只清理日志，启动游戏前必须恢复成功。路径穿越、符号链接、文件/目录类型冲突和损坏记录拒绝继续，不按“没有记录”处理。这里验证的是进程中断恢复，不承诺突然断电时的文件系统持久性。
+- **安装进行中**：启动器和 Nexus 页在后台检查当前 MOD 根目录的事务，遇忙提示等待。创意工坊的公开列表、导航和返回不等此检查；本地安装状态、下载及删除操作要等事务检查和当前目录的快照就绪。等待游戏启动时可以取消，不会中断安装。损坏的记录不当作空记录放行。
+- **大 MOD 目录**：首页先显示入口，再分别读取游戏状态、Steam 状态、MOD 数量和存档大小；数据就绪后只更新对应卡片，离屏、失焦或切到后台时停止首页卡片动画。首页和 MOD 页按实际 MOD 根共享后台清单快照，不限制 MOD 嵌套深度，也不跟随符号链接。启动器内的安装、删除和文件编辑使相应快照失效；通过 ADB 等外部工具改动后，可在 MOD 页点“重新扫描已安装的 MOD”。显示快照不能用于决定覆写、卸载或放行游戏启动。
+
+回归：`ModInstallReplacementTest`、`ModInstallStoreTest`、`ModImportSafetyTest`、`ModInstallReadinessTest`。宿主真实 ZIP/文件系统回归和跨 JVM 进程中断恢复 smoke 不代替 Android 真机更新、取消及导入 Dialog 验证。
 
 别名安全边界：manifest 的 `id` / `mod_id` / `modId` / `ID` 与 `pck_name` 的受支持拼写只能提供文件基名，不能含目录分隔符、控制字符、Windows 路径特殊字符或单独的 `.` / `..`；不改变合法 Unicode、点号、连字符名称。导入在别名生成和冲突确认前拒绝不安全名称；启动器清单扫描及 full compat 别名扫描不跟随符号链接，Java 与 full compat 的文件别名创建/删除再次校验同目录约束。该规则只限制导入与别名文件操作，不把普通 C# MOD 变成沙箱代码。运行时回归入口为 `port-mod/tests/ModManifestAlias.Tests`。
+
+### 2.2 导入归档格式与安全边界
+
+本地 MOD、Nexus 下载和 Workshop 下载目录中如果只包含一个归档文件，启动器会把它当作一次归档导入；单个 SAF 文件也会先按内容签名/名称识别。ZIP 继续使用现有 Java 解包路径，其他常见格式交给 `libarchive-android`：RAR/RAR5、7z、tar 及 gzip/bzip2/xz/zstd/lz4 压缩的 tar、单流压缩文件、cab、cpio、ar、lha 和 libarchive 构建支持的其它归档格式。导入 payload 使用同一套非 ZIP 解包器，SteamPipe 已下载目录不改变。
+
+归档只会展开到 app-private staging，并继续经过 MOD manifest、路径和文件覆盖检查。为避免归档炸弹或特殊文件逃逸，非 ZIP 归档拒绝加密条目、符号链接、硬链接、设备/套接字等特殊文件、路径穿越和超出条目/展开总量限制的输入；限制为 200,000 个条目、单文件 8 GiB、总展开 16 GiB。多卷归档必须由 libarchive 能从用户选择的主文件解析；加密归档需要先在可信设备解密后再导入。归档支持是离线导入能力，不改变运行时 MOD 加载协议。
+
 
 ### 3.1 三星 ROM 下拉菜单字体 fallback
 
@@ -89,6 +114,8 @@ MOD 卡片默认折叠，只显示左侧拖拽手柄、名称、版本/作者和
 
 搜索列表使用 RecyclerView 回收离屏卡片，分页只追加数据和新增行。图片采用 4–16 MiB（按应用堆上限调整）的字节计量 LRU、最多 3 个同时进行的加载任务、同 URL/目标尺寸请求合并，以及按目标尺寸采样解码；离屏目标取消等待中的请求，回收/销毁后不能收到错位图片。原图来源及兼容访问重试顺序不变。安装索引和 item 目录检查由低优先级单线程生成界面快照，恢复页面、安装、删除和更新检查后刷新；迟到快照不覆盖新状态。下载前置检查及本地 MOD 详情仍在后台按真实文件重新检查，不以 UI 快照代替下载安全边界。安装内容 SHA-1 计算不再持有索引锁，提交时重新读取最新索引后合并。
 
+退出创意工坊或图片查看器时，会取消正在读取的图片请求并正常关闭图片线程池，不再强制中断 OkHttp 的建连等待。兼容访问的外层请求取消会传递到当前内部请求，包括重定向后的请求和响应正文读取；已取消的图片不再尝试其他访问路径。普通连接失败、超时与图片解码失败仍保留原有回退顺序，不改变 MOD 的下载、更新和安装规则。回归：`SteamWorkshopDirectAccessTest`、`WorkshopImageCancellationTest`。
+
 详情页的预览图和截图点击后在应用内打开图片查看器，不再直接跳转浏览器。查看器支持双指缩放、单指拖动查看大图；长按图片可选择保存到系统相册或通过 Android 分享面板分享。图片仍沿用创意工坊兼容访问和原始地址重试策略，查看器使用临时缓存文件解码，不把压缩响应长期保留在内存中。
 
 创意工坊下载先加载 Steam 详情页的 `RequiredItems`，用 `<files>/workshop/library/index.json` 中记录的 `published_file_id` 与当前 launch profile MOD 根下对应 item 目录内真实存在的 MOD manifest 对照；若前置 item 未安装或本地文件已缺失，会弹出前置列表，用户可取消、只下载当前条目，或把缺失前置和当前条目放入队列一键下载。每个队列项仍先落到 `<files>/workshop/downloads/<published_file_id>-<uuid>/`，下载线程在后台运行，列表/详情按钮会立即显示圆形进度环和居中的方形停止按钮，下载页实时显示“下载中”；下载完成后调用 `ExtraSettingsRepository.prepareDownloadedModDirectory()` 把下载目录复制到 MOD 导入 staging，并检查 incoming MOD ID 是否与 item 目录外的已安装 MOD 冲突。提交成功后，启动器会把该 Workshop item 安装到设置中的导入分组（默认 `workshop`）下的 `<branch>/<published_file_id>/` 目录，更新同一 item 时固定沿用已安装记录的分支并直接覆盖同 ID 旧项，不再弹出覆盖确认；同一分支仍整体替换该目录，并在 `<files>/workshop/library/index.json` 按 `published_file_id@workshop_branch` 记录 `published_file_id`、`workshop_branch`、resolved manifest、解析来源、匹配 branch min/max、远端更新时间、导入的 MOD ID、item 安装根目录、大小和内容 SHA-1 摘要；导入成功的原始 `<files>/workshop/downloads/<published_file_id>-<uuid>/` 下载目录会立即静默删除，启动器/创意工坊页还会每天最多一次静默清理残留下载 staging；若记录已是当前版本且 item 目录仍能找到本地 MOD，列表/详情下载按钮会变为“详细信息”，点击后打开该 item 目录内 MOD 的本地详情；已下载页条目卡片和条目图标按钮会进入应用内 Workshop 详情，而不是跳转到 Steam App；若只有下载记录但 item 目录已找不到 MOD manifest，则显示本地文件已删除并把按钮改为重新下载。已下载页可删除单条下载记录，删除时可勾选同时删除对应 `published_file_id` item 目录。更新检查通过 Steam published file details 获取远端 `time_updated`，与记录的安装远端更新时间比较，标记 `available` / `current` / `failed`；重新下载更新固定沿用已安装记录分支，直接替换旧项；索引会隐藏并淘汰加分支前的 legacy 记录，避免更新后继续显示旧记录。
@@ -105,15 +132,15 @@ MOD 卡片默认折叠，只显示左侧拖拽手柄、名称、版本/作者和
 
 “创意工坊 → 设置”新增 **使用尖塔补给站下载**，说明为“使用apricityx的尖塔补给站实现不登录匿名下载”，默认关闭。开关左侧的“关于”图标可查看服务说明、鸣谢、版权声明，并跳转 [尖塔补给站](https://workshop.apricityx.top)、[关于页面](https://workshop.apricityx.top/about)、[版权声明](https://workshop.apricityx.top/legal/copyright) 和 [用户协议](https://workshop.apricityx.top/legal/terms)。
 
-- 开启后，新开始的下载直接通过 `SpireSupplyStationClient` 获取下载描述与短期 CDN 授权，不读取 Steam 登录令牌，不建立 Steam CM 会话，也不先解析 Steam 分支。UGC 文件仍经现有 Kotlin manifest/chunk 解密、解压、校验和 staging 导入流程；不安装或执行站点的浏览器脚本。关闭时保留原 Steam 下载路径，不自动回退或切源。
-- 站点目前提供默认内容，**游戏分支未验证**。“下载分支”偏好会保留，但不控制站点文件。安装命名空间固定为 `supply-station-default`，记录 `resolution_source=spire_supply_station` 和实际 manifest；这个名字不是 Steam 分支或版本兼容认证，已下载卡片会明确显示来源与限制。
-- Steam 源记录改用站点下载时仍进行同 ID 冲突确认，不把未知分支当作原记录直接覆盖；站点自身的更新沿用站点命名空间。开关关闭后，站点记录的更新会提示重新开启，或从条目页面改走 Steam 并选择分支。
+- 开启后，`SpireSupplyStationClient` 直接从站点获取下载描述和短期 CDN 授权，不读取 Steam 登录令牌，也不通过 Steam CM 解析下载分支。UGC 文件仍经现有 Kotlin manifest/chunk 解密、解压、校验和 staging 导入流程；不安装或执行站点的浏览器脚本。关闭时使用原 Steam 下载路径，下载失败不会自动切源。
+- **下载分支**设置两种下载源共用。自动模式仍优先使用本体记录的 Steam 分支，其次使用当前兼容包的分支；无法推断或设为“每次询问”时，补给站对 `/api/workshop/versions` 返回 `enabled=true` 的条目只列出 `MATCH` 候选，对未启用多分支快照（`enabled=false`）的单版本条目则回退提供 `public` 与 `public-beta` 两个默认分支选项并标注回退原因。固定分支（含自定义）和用户选中的分支用 `gameBranch` 请求下载描述；站点无法匹配时会报错或提示没有候选，不会退回未验证默认内容。选择候选后也会核对返回的 manifest。分支匹配不代表 MOD 可在 Android 上正常运行。
+- 补给站新下载按实际请求的分支安装，仍记录 `resolution_source=spire_supply_station` 和实际 manifest，已下载卡片显示分支与来源。旧 `supply-station-default` 记录保留原路径和来源，不冒充任何 Steam 分支。更新沿用已安装记录的分支；Steam 源记录改由站点下载时仍需同 ID 冲突确认。关闭站点开关不会自动用 Steam 更新站点记录。
 - 浏览、截图、前置 MOD 检查和常规更新检查仍沿用现有 Steam 公开元数据路径，此开关不是浏览目录换源。前置列表读取失败时，只有站点模式提供明确的“检查未完成”提示，用户确认后可只下载当前条目；不能把检查失败解释为无依赖。
 - Steam 下载的 401/403、`NoLicense`、`AccessDenied` 等授权错误会提示可在设置中开启该功能；普通网络或本地文件权限错误不添加该引导。站点自身授权失败不误报为用户需要登录 Steam。
 - CDN token、depot key、request code 与签名 URL 不写入安装 metadata 或下载日志；授权刷新时校验内容身份，不能在同一任务混用不同 manifest。站点及 CDN 的 TLS 校验保持开启。服务不保证所有条目可匿名下载；使用和分发仍需遵守 Steam、站点及 MOD 作者许可。
 - 站点下载描述或 CDN token 回应可能把 CDN origin 标为 `http://`；启动器仅把它当作同主机端点标识，校验主机/端口/路径后仍经 HTTPS 443 请求 manifest/chunk，站点专用 CDN transport 不跟随 HTTPS→HTTP 降级重定向。HTTPS 证书无效或主机不支持 TLS 时会尝试其他合法端点，不改用明文；普通 Steam 源的重定向策略不变。
 
-回归入口：`tools/android/gradle-with-s2-env.sh :steam-content:test`，覆盖关闭时不访问站点、开启时不访问 Steam CM、加密下载及凭证刷新、错误条目/内容变更拒绝、授权错误识别。
+回归入口：`tools/android/gradle-with-s2-env.sh :steam-content:test :testMonoReleaseUnitTest --tests 'com.godot.game.SteamWorkshop*'`，覆盖站点分支候选、描述与所选分支/manifest 不一致时拒绝下载、旧站点记录、CDN 授权刷新和下载队列中的分支/来源隔离。
 
 ## 5. NexusMods 商店导入
 
@@ -171,7 +198,12 @@ Java 附加设置页通过 `ExtraSettingsRepository` 写入当前 launch profile
 | `v0.108.0` stable | `v0.108.0` | `.env`: `STS2_ORIGINAL_V1080_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1080_ROOT` | `original-v0.108.0` |
 | `v0.109.0` / `v0.109.1` beta（旧测试） | `v0.109.0`（稳定 id，显示 v0.109.x） | `.env`: `STS2_ORIGINAL_V1090_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1090_ROOT`（历史名，指向最新 v0.109.1） | `original-v0.109.0` |
 | `v0.110.0` / `v0.110.1` public beta（旧测试） | `v0.110.0`（显示 v0.110.x） | `.env`: `STS2_ORIGINAL_V1100_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1100_ROOT`（指向 v0.110.1） | `original-v0.110.0` |
-| `v0.111.0` public beta | `v0.111.0` | `.env`: `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT` | `original-v0.111.0` |
+| `v0.111.0` public beta（旧测试） | `v0.111.0` | `.env`: `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT` | `original-v0.111.0` |
+| `v0.111.1` stable / `public`（当前） | `v0.111.1` | `.env`: `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT`（复用现有 v0.111.0 引用） | `original-v0.111.0` |
+| `v0.113.0` / `v0.113.1` public beta（保留） | `v0.113.0`（稳定 id，显示 v0.113.x） | `.env`: `STS2_ORIGINAL_V1130_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1130_ROOT`（历史名，指向 v0.113.1） | `original-v0.113.0` |
+| `v0.114.0` public beta（当前） | `v0.114.0` | `.env`: `STS2_ORIGINAL_V1140_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1140_ROOT` | `original-v0.114.0` |
+
+当前本地 matrix 有 11 个 active target，默认发行 APK 内置官方签名包而非本地源码产物。v0.111.1 stable / `public` 与 v0.111.0 beta / `public-beta` 仍分开记录，复用 `original-v0.111.0`、现有 V1110 引用及 `STS2_TARGET_1110`，不新增 flavor 或 V1111 变量。Workshop `auto` 优先使用 payload 的 Steam 来源分支，归档没有该字段时才回落到 target 的 `steam_branch`；不能只给旧 beta variant 追加 .1 的版本/SHA。
 
 开发步骤建议：
 
@@ -183,33 +215,41 @@ git -C port-mod status --short --branch
 (cd port-mod && ./tools/build-compat-matrix.sh)
 
 # 3. 可选：构建当前 fallback 或 legacy schema 1 诊断包
-REFERENCE_FLAVOR=original-v0.111.0 tools/android/build-port-mod.sh
+REFERENCE_FLAVOR=original-v0.114.0 tools/android/build-port-mod.sh
 # 或
 tools/android/build-port-mod.sh
 # 或
 (cd port-mod && ./tools/build-compat-pack.sh)
 
-# 4. 构建内置包/导入版 APK
-tools/android/stage-bundled-compat-packs.sh
-tools/package/build_importer_apk.sh
+# 4. 验证未发布的本地改动：stage 内置包 / 构建导入版 APK
+COMPAT_PACK_BUILD_MODE=matrix tools/android/stage-bundled-compat-packs.sh
+COMPAT_PACK_BUILD_MODE=matrix tools/package/build_importer_apk.sh
 ```
 
-只调试当前 target 时可运行 `(cd port-mod && ./tools/build-compat-matrix.sh --target v0.111.0)`；共享 v0.109.x 的稳定 target id `v0.109.0` 仍同时覆盖 v0.109.0/v0.109.1，历史 `original-v0.109.0` flavor 应指向最新 v0.109.1 引用；稳定 target id `v0.110.0` 同时覆盖 v0.110.0/v0.110.1，历史 `original-v0.110.0` flavor 应指向 v0.110.1 引用。legacy schema 1 诊断包仍用 `REFERENCE_FLAVOR=original` / `original-v0.106.1` / `original-v0.107.0` 指定对应原版 gate，单独调试 `v0.107.1` / `v0.108.0` / `v0.109.x` / `v0.110.x` / `v0.111.0` 可分别使用对应 `original-v*` flavor。
+只调试当前 beta target 时可运行 `(cd port-mod && ./tools/build-compat-matrix.sh --target v0.114.0)`；保留的 v0.113.x 使用 `--target v0.113.0`。单独构建当前 stable/public v0.111.1 用 `--target v0.111.1`，compile gate 仍为 `original-v0.111.0` / V1110 / `STS2_TARGET_1110`，并保留旧 beta `--target v0.111.0`。共享 v0.109.x / v0.110.x 仍用各自的历史 target id 和 flavor，引用用 v0.109.1 / v0.110.1。legacy schema 1 诊断包用 `REFERENCE_FLAVOR=original` / `original-v0.106.1` / `original-v0.107.0` 指定原版 gate。
 
 v0.110.0 是游戏 MOD API 更新，不只是 Android target 更新；v0.110.1 仅包含不触达 Android compat 的 AutoSlay/lobby 实现修复，继续共用 v0.110.x target。该 API 线移除了 `Scare`、`OutbreakPower`、旧 `LobbyPlayer`、`JoinFlow.MockInfo`、`MegaInput.accept/releaseCard` 与旧 controller/keyboard mapping API。v0.111.0 再次使用独立 target：原版新增 transport-level `HandshakeManager`，`NetClientGameService` / `NetHostGameService` 构造时必须传入 `PeerVersionInfo`，版本、ModelDb hash 与 MOD 校验在消息总线启用前完成；Android LAN 只传入 `PeerVersionInfo.LocalDefault()` 并继续使用原版握手与 wire protocol。`AnimState` 同时把 trigger branch 字段改名并增加条件 next-state graph，compat 动画预热会读取两种字段形状。直接静态引用这些变化成员的普通 MOD 必须发布匹配 v0.111.0 的版本；full compat 不会向 `sts2.dll` 伪造已删除成员。
+
+v0.111.1 与 v0.111.0 的托管 API、运行时 IL 和依赖等价，差异为构建身份、release 元数据及新增的一项 patch-notes PCK 资源，所以共享上述实现而不新增 Java/C# 补丁。兼容层继续让实际 payload 的原版 `HandshakeManager` 检查版本、ModelDb hash 和 MOD，不增加协议绕过，不承诺 .0/.1 跨版本 LAN。桌面差异审计及原版 ModelDb native/headless 初始化不能替代 Android UI/玩法、普通 MOD 初始化与实际同版本联机验证；历史 .0 MOD 回归结果不能改写为 .1 或 Android 认证。
+
+v0.113.0 是独立 target，使用 `STS2_TARGET_1130`，不与 v0.111.0 共用 variant。LAN 加入直接走原版 `NJoinFriendScreen.JoinGameAsync`，让 payload 管理 `JoinFlow.Begin(SceneTree)`、取消、错误和模式路由；host 保留 `isCustom` 与 Standard/Daily/Blitz/Dread 的原版入口，读档使用 `IsCustomGame`。商店确认在一次性 allowance 内重放原版 `OnSelected()` 并等待实际任务，不再反射调用已删除的 `OnTryPurchase`；旧 target 也回到各自原版购买流程。新版宝箱保留预置 1–6 个遗物布局及 Large icon reveal，仅为更大容量补充布局。atlas-aware blur 的 `uv_region/radius_scale` 实例参数与旧 shader 不兼容，因此只在 v113 保留原版卡面 blur，不再安装已删除的 `NEpochSlot._blurShader` 修复；其他已审计 shader variants 不变。普通 MOD 仍须自行匹配该版本 API，compat 不补造已删除成员；桌面回归不等于 Android GPU/触控/跨设备认证。
+
+v0.113.1 与 v0.113.0 共用上述 variant，保留 target id `v0.113.0`、flavor `original-v0.113.0` 与 `STS2_TARGET_1130`，显示为 v0.113.x，并声明两版完整 DLL SHA。V1130 引用应指向最新 v0.113.1。两版并非所有 API/IL 相同：v0.113.1 删除 `HoverTipAlignment.Center`、新增 `NHoverTipSet.SetAlignmentBelow` 并调整药水、玩法和存档逻辑；compat 没有调用删除项，所用初始化、LAN、商店、宝箱、输入和显示合约不变，scene/material/shader 条目也不变，因此无需新增运行时分支。普通 MOD 仍须匹配实际 payload，不能因共享 Android target 就推断两版 MOD API 或跨版本 LAN 兼容。
+
+v0.114.0 的托管 API 和方法 IL、宝箱投票消息及 PCK 均有变化，因此分开记录 target/版本/DLL SHA，并用实际 v0.114.0 原版引用编译。热键和宝箱轮次由原版负责；沿用 v0.113 的 Android 补丁与 atlas-aware blur，不新增运行时分支或 legacy 包。普通 MOD 必须匹配这一版本的游戏 API。
 
 ## 8. 新增游戏版本 checklist
 
 新增一个目标游戏版本时，至少需要：
 
-1. 准备对应 PC 原版/解包目录或 DLL 引用目录，并在 `.env.example` / 文档中增加对应 `STS2_ORIGINAL_*_REFERENCE_DIR` 说明。
-2. 为新版本定义 `ReferenceFlavor` 到 `CompatReferenceDir` 的解析方式（脚本映射或显式环境变量），不要提交指向个人 workspace 的 symlink。
-3. 在 `port-mod/targets/active/<target_id>/target.json` 新增 target 描述，包含 `target_id`、`versions`、`reference_flavor`、`source`、可选 `sts2_dll_sha256` 与 compile constants；同一 API-compatible variant 支持多个原版 DLL 时，`sts2_dll_sha256` 可写去重后的字符串数组。
+1. 准备对应 PC 原版/解包目录或 DLL 引用目录；若 API/运行时 IL 与依赖经审计等价，可复用现有 compile gate，并在 `.env.example` / 文档说明，不必新建 reference 变量。实际本体、资源与运行时验证输入仍需匹配各自版本。
+2. 明确 `ReferenceFlavor` 到 `CompatReferenceDir` 的解析方式；优先复用等价的既有映射，只有需要新引用合约时才新增 flavor/变量，不要提交指向个人 workspace 的 symlink。v0.111.1 保留 `original-v0.111.0` / V1110 即为复用示例。
+3. 在 `port-mod/targets/active/<target_id>/target.json` 新增 target 描述，包含 `target_id`、`versions`、`channel`、`steam_branch`、`reference_flavor`、`source`、可选 `sts2_dll_sha256` 与 compile constants；同一 API-compatible variant 且分支等元数据相同的多个原版 DLL 可使用去重 SHA 字符串数组。若 Steam 分支不同，即使共享实现也应保留独立 metadata target。
 4. 若源码需要版本差异，优先新增 target adapter/capability；只有无法避免时才使用少量条件编译。
 5. 用对应 `ReferenceFlavor` 做 compile gate，并运行 `port-mod/tools/build-compat-matrix.sh` 覆盖所有 active target。
-6. 运行 `tools/android/stage-bundled-compat-packs.sh`。
-7. 更新 `AGENTS.md`、`doc/architecture/project-structure.md`、本文件，并在 `.agent/agent-docs/changelog/` 写 agent changelog。
-8. 构建 `tools/package/build_importer_apk.sh` 并做至少一次导入/启动 smoke test。
+6. 运行 `COMPAT_PACK_BUILD_MODE=matrix tools/android/stage-bundled-compat-packs.sh`，确保新 target 被 stage；默认 release 模式不包含未发布的新 target。
+7. 更新 `AGENTS.md`、`doc/architecture/project-structure.md`、本文件及相关构建/加载文档。
+8. 用 `COMPAT_PACK_BUILD_MODE=matrix tools/package/build_importer_apk.sh` 构建并做导入/启动 smoke test；完成后据实在 `.agent/agent-docs/changelog/` 记录实际证据与未验证项。正式发布按 [构建文档 §6](../build/building-and-packaging.md#6-构建内置兼容包) 签名、发布及验签内置。
 9. 只有需要 legacy schema 1 对照包时，才额外新建 `compat/vX.Y.Z` 分支、新增/更新 `compat_manifest.*.json`，并更新 `tools/android/bundled-compat-packs.json`。
 
 ## 9. patch 开发注意事项
@@ -217,6 +257,7 @@ v0.110.0 是游戏 MOD API 更新，不只是 Android target 更新；v0.110.1 �
 - 优先使用 prefix/postfix 和反射兜底，谨慎使用复杂 transpiler；Android 上 MonoMod/Cecil/Godot StringName 生命周期问题更容易暴露。
 - 任何直接引用游戏内部类型的 patch 都可能随游戏版本变化失效，应通过 active target compile gate 验证；只在单版本复现的问题优先收敛到 target adapter/capability 或条件编译，不要默认拆回 compat 分支。
 - `ModEntry.Apply()` patch 顺序很重要：BaseLib/RitsuLib 与平台/路径类 patch 必须早于 ModLoader。
+- BaseLib 扩展存档必须沿用其自身的 `ExtendedSavePatches.Patch(Harmony)` 注册，不得因历史 workaround 全局屏蔽 JSON 扩展字段；这会让 `CardModifier` 等数据在保存时静默丢失。当前只保留独立的异步状态机 hook 降级，不能把扩展存档恢复宣称为 BaseLib 完整兼容。修复不补回旧存档中已丢失的修改；测试前保留备份，并在目标 Android 设备上验证保存退出、进程重启和继续游戏。开发机数据回归见[离线验证流程](offline-mod-validation.md#33-baselib-扩展存档原生回归)。
 - Android temp 目录必须尽早配置，否则 Harmony/MonoMod 可能尝试使用不可写 `/tmp`。
 - Shader/resource overlay 资源应放入 `port-mod/overlay/`，重新打包 `port_compat.pck` 后才能生效。
 - 普通 MOD loader 的目标是尽量复用游戏原本的 scanner、dependency sort 和 TryLoadMod，减少与 PC 行为分叉。
@@ -270,25 +311,52 @@ schema 1 legacy 单目标 manifest：
 }
 ```
 
-schema 2 family manifest：
+schema 2 family manifest（节选；完整包包含上表 11 个 target）：
 
 ```json
 {
   "schema": 2,
   "pack_id": "sts2-android-compat",
   "display_name": "STS2 Android Compatibility",
-  "compat_version": "0.6.0-dev",
+  "compat_version": "0.7.3-dev",
   "channel": "mixed",
   "targets": [
     {
-      "target_id": "v0.111.0",
-      "versions": ["v0.111.0"],
-      "source": "original_pc_reference_v0.111.0",
-      "steam_branch": "public-beta",
-      "sts2_dll_sha256": "0861bfa1df347538d932f22d580e75420f08082792eb914e53b4882764acdbe9",
+      "target_id": "v0.111.1",
+      "versions": ["v0.111.1"],
+      "channel": "stable",
+      "source": "original_pc_reference_v0.111.1",
+      "steam_branch": "public",
+      "sts2_dll_sha256": "3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5",
       "artifacts": {
-        "dll": "variants/v0.111.0/STS2Mobile.dll",
-        "overlay_pck": "variants/v0.111.0/port_compat.pck"
+        "dll": "variants/v0.111.1/STS2Mobile.dll",
+        "overlay_pck": "variants/v0.111.1/port_compat.pck"
+      }
+    },
+    {
+      "target_id": "v0.113.0",
+      "versions": ["v0.113.0", "v0.113.1"],
+      "source": "original_pc_reference_v0.113.1",
+      "steam_branch": "public-beta",
+      "sts2_dll_sha256": [
+        "a6cc282c52b96ad2e01d5692b1144b33aa8e3ba4e969582f648ecb13b2f751d7",
+        "62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3"
+      ],
+      "artifacts": {
+        "dll": "variants/v0.113.0/STS2Mobile.dll",
+        "overlay_pck": "variants/v0.113.0/port_compat.pck"
+      }
+    },
+    {
+      "target_id": "v0.114.0",
+      "versions": ["v0.114.0"],
+      "channel": "beta",
+      "source": "original_pc_reference_v0.114.0",
+      "steam_branch": "public-beta",
+      "sts2_dll_sha256": "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d",
+      "artifacts": {
+        "dll": "variants/v0.114.0/STS2Mobile.dll",
+        "overlay_pck": "variants/v0.114.0/port_compat.pck"
       }
     }
   ]

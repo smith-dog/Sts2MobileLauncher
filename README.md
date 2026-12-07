@@ -36,14 +36,20 @@
 
 This project is an experimental, unofficial Android port and launcher framework for *Slay the Spire 2*. It **DOES NOT** contain any base game files. Instead, it provides an Android shell that allows players to import and run their legally owned PC game files on mobile devices, featuring support for Mod loading, Steam Workshop browsing/direct ID or URL opening/download tracking with anonymous public browsing and WorkshopOnAndroid-compatible access fallback, local save snapshots, Steam Cloud and WebDAV save synchronization, and launcher update checks from the About page. When an update is found, the launcher can open either the GitHub release page or the Bilibili dynamic feed.
 
+The launcher follows Android’s language setting. Traditional Chinese is shared across Taiwan, Hong Kong and Macao; this does not change the language of the imported game.
+
+**Versions → Compatibility Packs → Online Updates** checks the project's [official compatibility releases](https://github.com/ModinMobileSTS/sts2-android-compat/releases) and lists signed versions you can install without updating the APK. When no installed full pack matches your game, the launch prompt can offer to download a verified official pack and continue. Checks never install updates on their own, and an older copy bundled with the APK cannot silently replace a newer installed pack. Online updates require a trusted release key in the APK and a signed release; local packs, ZIP import and the offline fallback still work without them.
+
+The first signed pack, [v0.8.0](https://github.com/ModinMobileSTS/sts2-android-compat/releases/tag/v0.8.0), is available for OTA testing. It requires a launcher build that trusts `sts2-compat-release-v1`; the pack release does not include a launcher APK.
+
 **The core architecture consists of three layers:**
 1. **Android Launcher Shell (`android/`):** Handles game data importing, Steam login and game downloading, Steam Workshop public browsing, direct ID/URL opening, and download tracking with default compatible-access routing for networks where Steam Community/API or SteamPipe CDN direct connections time out, local save snapshots, Steam Cloud/WebDAV save syncing, and local file/MOD management. Once everything is ready, it boots up the Godot game process.
 The launcher utility pages use a compact dark Material 3 shell, including toolbars, dialogs, and bottom sheets. File Browser provides clickable breadcrumbs, a clipboard banner, name/time/size sorting, add/import actions, and readable contextual multi-select controls. Logs provides source/date filtering and a **Package latest** action that shares the newest live `godot.log` and `sts2.log`, excluding archives. File multi-selection offers share/export; the line-numbered viewer switches between whole-file actions and copy/share/expand-range actions, with working wrap/horizontal-scroll modes, in-file search, and smooth pinch-to-resize text. The Workshop page is unchanged by this UI update.
 The log list scan runs off the UI thread with an iterative traversal that avoids per-directory sorting and unnecessary canonical-path work. It publishes discovered entries in small batches, so the list can populate progressively while a native circular progress indicator and scanning status remain visible until traversal completes.
 2. **Android Compatibility Pack (`port-mod/` submodule):** Acts as a low-level hook (based on Harmony), loaded at the very beginning of the game boot process. It intercepts and fixes various PC-to-Android incompatibilities (e.g., input adaptation, path redirection, PC-specific shader replacement, Mod loader bridging).
-3. **Base Game (Provided by User):** Supplied by the user either by importing the PC version's `SlayTheSpire2.zip` or by legally downloading it via the SteamPipe API after logging into their Steam account within the app.
+3. **Base Game (Provided by User):** Supplied by the user either by importing the PC version's `SlayTheSpire2.zip` or another supported archive (including RAR/RAR5, 7z, tar/tgz/tbz/txz, gzip, bzip2, xz, zstd, lz4, cab, cpio, ar, and lha), or by legally downloading it via the SteamPipe API after logging into their Steam account within the app.
 
-The log viewer's **LLM analysis** menu opens an optional, separate conversation page. Configure a trusted OpenAI-compatible Chat Completions endpoint, API key, model ID, and optional reasoning effort. Connection settings are encrypted locally. After explicit consent, the first request contains only the question and authorized file metadata; the model explores evidence through bounded `read_lines` and literal `search_logs` tool calls instead of receiving the whole log. Tool results can contain private data, so use a trusted service, preferably over HTTPS. See [module boundaries and usage](doc/architecture/project-structure.md#31-日志分析模块).
+Open **Log Assistant** from the log list toolbar or **LLM analysis** in a file’s menu. Configure an OpenAI-compatible Chat Completions provider with tool calling, then ask “Why did the game crash on its last launch?” The assistant can find current and rotated app logs, search for a literal keyword and read the surrounding lines while the game keeps writing. There is no file picker or per-question approval. Only your question, conversation and requested evidence go to the provider; connection settings are encrypted locally. Answers stream into the chat and are rendered with [Markwon](https://github.com/noties/Markwon). See [tool behavior and scope](doc/architecture/project-structure.md#31-日志分析模块).
 
 The Steam game-download page's **Custom** card supports either a branch name or an exact **ManifestID**. Manifest mode can read the current manifests of visible Steam branches or accept a manually entered ManifestID for the Windows depot (`2868841`); the list is not a historical catalog. Downloads still require an account that owns the game and Steam authorization. Unavailable snapshots do not fall back to another version, and downloading an older build does not guarantee Android compatibility. Use an isolated launch profile for old saves/MODs. See the [Steam download flow](doc/plan/steam/steam-login-download-cloud-plan.md#92-ui-入口).
 
@@ -51,7 +57,12 @@ Steam Cloud and WebDAV keep normal saves (`profile1–3/saves`) and MOD saves (`
 
 Custom player counts above four remain experimental. The full compatibility pack now dynamically creates treasure relic holders and rest-site character slots, including safe fifth-player focus and distinct treasure award/fight hand placement; this fixes the five-player chest flow that previously stopped after rock-paper-scissors. Other vanilla screens may still contain four-player assumptions, so the configurable capacity is not a guarantee that every player count is supported end to end.
 On Android, the full compatibility pack restores the multiplayer reaction button that is missing from the imported PC scene. It remains available after entering a multiplayer lobby, including the character/ready screen and visible wait overlays, not only after the run has started. Touch and drag from the floating button to choose one of the original reaction-wheel wedges, then release to send it through the payload's existing reaction synchronizer. The wheel is centered on the button in viewport coordinates, and its selection animation keeps a stable neutral position for every wedge after responsive Canvas/UI resizing, so pointing around a full circle no longer shifts the wheel toward the lower-right. On release, the viewport center is converted back to the reaction container's control space before the original local animation and network normalization run, keeping the sent reaction visible under scaled Canvas layouts. The Extra Settings → System switch `Show multiplayer emoji button` controls the button at runtime and defaults to enabled.
+The Extra Settings → Input switch **Use built-in full keyboard** (off by default) replaces the on-screen keyboard inside the game with a PC-style layout drawn by the launcher. It follows the normal hardware-keyboard path: the game receives ordinary key events with the current Shift/Ctrl/Alt/Win state, so combinations such as `Ctrl+S`, `Shift+Tab` or `Alt+Left` work for PC-oriented MODs. Tap a modifier once to arm it for the next key, long-press it to keep it held, and toggle Caps Lock independently. Esc and F1–F12 are always visible, with no Fn collapse button; the direction keys use `↑ ↓ ← →` legends while still sending normal arrow-key events. Tap the floating segmented switcher above the keyboard to jump between the built-in keyboard and the system keyboard; only one is shown at a time. Keys the game ignores have no side effects, and turning the switch off restores the original system-keyboard behavior.
+
+Bluetooth/USB keyboards and mice use Godot's existing physical-input path. With the current APK and **full compatibility pack**, an actual hardware key press, mouse click/wheel or deliberate mouse movement switches touch-only card previews, reward/shop confirmation and tooltip restrictions back to PC behavior; the next finger press restores the saved touch settings. Connecting a device alone does not switch modes. An active pointer gesture keeps its original rules through release; input from a competing pointer is ignored until that competing stream ends. The built-in keyboard, system IME and floating touch-mouse button do not masquerade as hardware. Physical Escape keeps the game's normal rebindable key-down/key-up path; Android Back still performs cancel/pause. No extra setting or key mapping is added, and offline bootstrap does not provide these interaction patches. See [input and compatibility loading](doc/runtime/compat-pack-loading-flow.md).
 The full compatibility pack also supplies the game's locale-font fallback to Godot popup windows, including `OptionButton` dropdown items and separators. Some Samsung firmware does not reliably select CJK fonts for these separate popup windows; the fix preserves their existing fonts and does not bundle duplicate game fonts.
+
+**Settings → System → Preload details** includes an experimental **Native render-replica warmup** switch, off by default and requiring the full compatibility pack. It draws plain native replicas extracted from static VFX scenes and the current combat without adding the original source nodes to the tree or running their `_Ready()` callbacks; off-tree constructors may still execute. It depends only on the preload master switch, so older warmup options can be disabled manually for comparison. It does not warm audio or managed-code JIT and cannot guarantee complete shader coverage or hitch-free play. See the [warmup boundaries and diagnostics](doc/runtime/compat-pack-loading-flow.md).
 
 ---
 
@@ -76,15 +87,20 @@ The creation of this project relies heavily on the explorations of the open-sour
 - **[WorkshopAndroidDownloader](https://github.com/Apricityx/WorkshopAndroidDownloader)**
   Android Steam Workshop downloader reference used for the launcher Workshop browsing, download, and update-tracking flow.
 - **[Spire Supply Station / 尖塔补给站](https://workshop.apricityx.top), by apricityx**
-  Optional anonymous Workshop download service. Enable **Download with Spire Supply Station** in Workshop settings (off by default); the About icon beside the switch provides acknowledgements, copyright information and external links. The native downloader does not send Steam login credentials to the service. Site-default content has no verified game branch; see [Workshop download notes](doc/modding/mod-and-compat-notes.md#41-可选的尖塔补给站下载) and the [service terms](https://workshop.apricityx.top/legal/terms).
+  Optional anonymous Workshop download service. Enable **Download with Spire Supply Station** in Workshop settings (off by default); the About icon beside the switch provides acknowledgements, copyright information and external links. The native downloader does not send Steam login credentials to the service. **Download branch** applies to both sources; the station can only download branches it can match for the item. See [Workshop download notes](doc/modding/mod-and-compat-notes.md#41-可选的尖塔补给站下载) and the [service terms](https://workshop.apricityx.top/legal/terms).
 - **[STS2-RitsuLib](https://github.com/BAKAOLC/STS2-RitsuLib) / [BaseLib-StS2](https://github.com/Alchyr/BaseLib-StS2)**
   Served as vital test baseline reference libraries for troubleshooting Android MOD compatibility.
+  The native [BaseLib save regression](doc/modding/offline-mod-validation.md#33-baselib-扩展存档原生回归) uses a locally supplied BaseLib DLL and original game references; neither is redistributed by the test project.
 - **[Google Material Symbols](https://fonts.google.com/icons)**
   Provides the official rounded icon outlines used by the launcher UI, generated into Android vector drawables from the bundled font.
 - **[Android desugar_jdk_libs](https://github.com/google/desugar_jdk_libs)**
   Provides Java 8+ library API compatibility (including `java.time`) for Android 7.x devices.
+- **[libarchive-android / libarchive](https://github.com/zhanghai/libarchive-android)**
+  Provides the non-ZIP archive reader used by local payload and MOD imports. ZIP keeps the existing Java path; encrypted entries, links, and special files are rejected before staging is committed.
 - **[Godot Engine / Godot.NET.Sdk](https://github.com/godotengine/godot)**
   Provides the engine and Android template. The test-only Godot.NET.Sdk 4.5.1 harness also exercises native resource preparation and shader lifecycle behavior using synthetic scenes, without commercial game data or additional APK dependencies.
+- **[Spine Runtimes / spine-godot](https://github.com/EsotericSoftware/spine-runtimes/tree/4.2/spine-godot)**
+  Combat animation warmup constructs a fresh native Spine sprite instead of duplicating and stripping its mesh children. The [native regression](doc/runtime/compat-pack-loading-flow.md) uses an independently supplied official extension and synthetic artwork; it adds no APK dependency. Spine's own runtime/editor licensing applies, not MIT.
 - **[.NET / Mono](https://github.com/dotnet/runtime) / [Ekyso StS2-Launcher](https://github.com/Ekyso/StS2-Launcher)**
   The existing custom Android Mono runtime is retained. An **opt-in experimental memory-total repair** changes one SHA-pinned ARM64 instruction, without changing heap limits or the MOD itself. It is not a source rebuild or a complete Android memory-accounting fix; the native library remains unchanged by default. See [scope, test builds and rollback](doc/build/building-and-packaging.md#41-实验性-mono-内存总量修复默认关闭).
 - **[Ekyso Harmony / MonoMod](https://github.com/Ekyso/Harmony)**
@@ -139,24 +155,34 @@ cp local.properties.example local.properties
 > **Note:** The `.env` file must configure `JAVA_HOME`, `ANDROID_HOME`, `DOTNET_BIN`, and the original PC DLL reference paths used for compiling the compatibility pack (`STS2_ORIGINAL_*_REFERENCE_DIR`).
 
 ### 4. Sync Runtimes and Dependencies
-Run the following script to extract large runtime artifacts (Godot templates, FMOD, etc.) to their designated locations (these files are git-ignored and must be generated locally):
+After preparing the local reference inputs, run the following script to stage the runtime artifacts into git-ignored directories:
 ```bash
 tools/android/sync-runtime-from-references.sh
 ```
-The Android FMOD engine and Godot bridge must match the PC game's 2.03.06 release. Place the matched arm64 native libraries beside the AAR in `arm64/`, or set `STS2_FMOD_ANDROID_LIBS_DIR` in `.env`. Sync rejects older or mixed binaries instead of repackaging the old reference runtime. See [`doc/build/building-and-packaging.md`](doc/build/building-and-packaging.md).
+The pinned Android FMOD 2.03.06 libraries and `fmod-release.aar` come from Utopia-rise's [prebuilt 6.1.0-4.5.0 addon](https://github.com/utopia-rise/fmod-gdextension/releases/download/6.1.0-4.5.0/addons.zip). See [FMOD Android build inputs](doc/build/building-and-packaging.md#44-fmod-android-构建输入) for the debug/release layout, checksums, and why the APK cannot be used as the reference input.
 
-### 5. Compile Compatibility Packs (Compat Packs)
-Compile and stage all bundled compatibility artifacts into APK assets:
+### 5. Stage Compatibility Packs (Compat Packs)
+Stage both bundled compatibility artifacts into APK assets:
 ```bash
 tools/android/stage-bundled-compat-artifacts.sh
 ```
-This stages the flattened schema-2 full compatibility family pack from `port-mod/` and the generic `offline-bootstrap/` fallback pack. The current `v0.111.0` public-beta build has an independent target because it moves version, ModelDb-hash, and MOD validation into a transport-level handshake and requires version information when constructing host/client services. The older `v0.110.x` line keeps its stable shared target id for v0.110.0/v0.110.1, whose compat-facing API is equivalent; v0.109.0/v0.109.1 similarly share the stable `v0.109.0` id. A target may declare `sts2_dll_sha256` as either a legacy string or a list of API-compatible hashes. The offline bootstrap is only auto-matched when an imported game payload has no installed exact SHA/version compatibility pack. Its wildcard is a best-effort fallback rather than a compatibility guarantee: probe contract v2 resolves only understood runtime API shapes, marks success after real ModelDb initialization, and prevents a known-failed pack/version/payload-SHA tuple from being auto-selected again. Run `offline-bootstrap/tools/test-offline-contract.sh` to validate synthetic API changes and every locally configured original reference.
+By default, the build verifies and embeds the original schema-2 ZIP from the [official v0.8.0 Release](https://github.com/ModinMobileSTS/sts2-android-compat/releases/tag/v0.8.0) (revision 800, 11 targets), plus the separately built `offline-bootstrap/` fallback pack. The official pack is available offline on first install. Its exact ZIP hash is recognized as installed in the online list.
+
+See the [release SOP](doc/build/building-and-packaging.md#6-构建内置兼容包) for choosing between an OTA-only compatibility release, a new APK with a pinned official release, and a local development build. Signing and build-time verification use [Python `cryptography`](https://github.com/pyca/cryptography); only publishing requires the Ed25519 private key. The APK bundler trusts the same public key as the launcher.
+
+The current **v0.114.0 public-beta** payload (Steam build `26909018`) gets its own target and original DLL reference in the existing family pack. It reuses the v0.113 patch implementation; the old v0.113.x target and stable v0.111.1 support are retained. The payload identifies this build as v0.114.0, not v0.113.2.
+
+The **v0.111.1 stable/public** target is separate from the retained **v0.111.0 beta/public-beta** target. Its original `sts2.dll` SHA-256 is `3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5`. Both reuse `original-v0.111.0`, the existing v0.111.0 `STS2_ORIGINAL_V1110_*` references and `STS2_TARGET_1110`; there is no new flavor or V1111 variable. The managed API/runtime IL and dependencies are equivalent, but separate target metadata keeps Workshop's `auto` branch fallback correct for archive imports: v0.111.1 uses `public`, while v0.111.0 keeps `public-beta`. This does not override a branch recorded by a Steam payload download. Desktop audit and native/headless ModelDb initialization are not Android UI/gameplay, ordinary MOD or LAN certification, and do not establish v0.111.0/v0.111.1 cross-version LAN support. For an optimized v0.111.1 body ZIP, use the matching v0.111.1 original ZIP and `s201111` project in the [body export example](doc/build/building-and-packaging.md#11-生成-android-优化本体-zip可选).
+
+The retained `v0.113.x` public-beta variant supports **v0.113.0 and v0.113.1** under the stable target id `v0.113.0`, with both exact DLL hashes. It retains the v113 game-mode, merchant, treasure-layout and atlas-aware blur adaptations and the payload-owned transport handshake introduced in v0.111.0. v0.113.1 changes gameplay, saves and tooltip APIs without changing the contracts used by this variant; shared Android compatibility does not imply ordinary MOD API equivalence or cross-version LAN support. The historical `original-v0.113.0` / V1130 compile gate uses v0.113.1 references. The older `v0.111.0` target remains available. The `v0.110.x` line keeps its shared target id for v0.110.0/v0.110.1; v0.109.0/v0.109.1 similarly share `v0.109.0`. A target may declare `sts2_dll_sha256` as a legacy string or a list of supported hashes.
+
+The offline bootstrap is only auto-matched when no installed full pack matches the imported payload's SHA/version. Its wildcard is a best-effort fallback, not a compatibility guarantee: probe v2 accepts only understood runtime API shapes, marks success after real ModelDb initialization, and prevents a known-failed pack/version/payload-SHA tuple from being auto-selected again. Run `offline-bootstrap/tools/test-offline-contract.sh` to validate synthetic API changes and every locally configured original reference.
 
 If the current launch profile has no usable compatibility pack, launching now opens a recommendation bottom sheet instead of only showing an error. It first recommends the best matching bundled or installed full target; only when no full target matches does it offer the generic offline fallback. The profile is changed only after the user chooses **Use recommendation and continue**, and the sheet can instead open compatibility pack management directly.
 
-If you only need to rebuild the full `port-mod` family pack, use:
+To rebuild the full family from unpublished changes in your local `port-mod` checkout, explicitly select `matrix`:
 ```bash
-tools/android/stage-bundled-compat-packs.sh
+COMPAT_PACK_BUILD_MODE=matrix tools/android/stage-bundled-compat-packs.sh
 ```
 Legacy per-version branch packs remain available for diagnostics:
 ```bash
@@ -178,7 +204,14 @@ Run the build script. This will output an "Importer APK" that **DOES NOT** conta
 ```bash
 tools/package/build_importer_apk.sh
 ```
-Upon successful build, the APK will be output to `dist/sts2-re-importer.apk`.
+The importer uses the signed, pinned official compatibility ZIP unless you opt into `COMPAT_PACK_BUILD_MODE=matrix` to test local compatibility changes.
+Upon successful build, the APK is output to `dist/sts2-re-importer.apk`. Release
+builds explicitly enable **v1/v2/v3** and disable v4; no `.idsig` is produced or
+required. Packaging verifies all three and, if a previous stable APK exists,
+refuses to replace it with a different signing certificate. Keep the **original
+keystore and certificate** for in-place updates, even if earlier releases used a
+debug certificate; generating another debug keystore or switching to a new key
+breaks that identity. See [signing and update checks](doc/build/building-and-packaging.md#31-apk-签名方案与更新身份).
 
 Android display refresh rate is selectable in Extra Settings → System below
 Preload: **High refresh (default)** requests the highest compatible rate,

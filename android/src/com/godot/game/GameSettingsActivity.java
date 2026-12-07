@@ -1,13 +1,21 @@
 package com.godot.game;
 
 import android.animation.ObjectAnimator;
+import android.app.Dialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.OperationCanceledException;
+import android.os.SystemClock;
 import android.text.TextUtils;
+import android.text.format.Formatter;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -33,6 +41,7 @@ import com.google.android.material.navigation.NavigationBarView;
 import com.google.android.material.navigationrail.NavigationRailView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.checkbox.MaterialCheckBox;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
 
@@ -44,7 +53,12 @@ import com.godot.game.webdav.WebDavSettings;
 import com.godot.game.webdav.WebDavSyncManager;
 
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class GameSettingsActivity extends AppCompatActivity implements ExtraSettingsActions {
 	private static final String TAG = "Sts2ExtraSettings";
@@ -56,25 +70,58 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	private static final int REQUEST_IMPORT_MOD = 1003;
 	private static final int REQUEST_EXPORT_FULL_DATA_BACKUP = 1004;
 	private static final int REQUEST_IMPORT_FULL_DATA_BACKUP = 1005;
+	private static final int REQUEST_STEAM_PAYLOAD_RESULT = 1008;
+	private static final long COMPAT_LAUNCH_DIALOG_CHECK_DEBOUNCE_MS = 45_000L;
+	private static final ExecutorService MOD_IMPORT_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "sts2-mod-import"));
 
 	private ExtraSettingsRepository repository;
 	private PayloadManager payloadManager;
 	private CompatPackManager compatPackManager;
+	private CompatPackReleaseRepository compatReleaseRepository;
+	private CompatPackReleaseIndex compatReleaseIndex;
+	private long compatReleaseLastChecked;
+	private long lastCompatLaunchDialogCheckElapsedMs = -1L;
+	private int compatReleaseCheckMessage;
+	private boolean startupCompatCheckRequested;
+	private boolean compatImportCheckPending;
+	private boolean compatReleaseChecking;
+	private boolean compatReleaseForceInFlight;
+	private boolean compatReleaseForceQueued;
+	private Dialog compatReleaseDialog;
+	private Runnable renderCompatReleaseDialog;
+	private AlertDialog compatDownloadDialog;
+	private CancellationSignal compatDownloadCancellation;
+	private long compatNavigationGeneration;
+	private long compatForegroundGeneration;
 	private GameBodyVersionManager gameBodyVersionManager;
 	private LaunchProfileManager launchProfileManager;
 	private FrameLayout contentFrame;
+	private GamePage homePage;
+	private boolean resumed;
 	private BottomNavigationView bottomNavigationView;
 	private NavigationRailView navigationRailView;
 	private boolean busy;
 	private boolean launchUpdateCheckRequested;
 	private boolean bundledPayloadAutoExtractRequested;
 	private boolean bundledPayloadAutoExtractCheckRunning;
+	private String pendingBundledPayloadProfile;
+	private boolean bundledPayloadImportStarted;
 	private boolean bundledCompatPackBootstrapFinished;
 	private boolean pendingLauncherDirectLaunch;
 	private boolean pendingCompatRecommendationLaunch;
 	private boolean preLaunchLocalSnapshotCreated;
 	private boolean cleanExitMaintenanceChecked;
 	private int currentTabId = R.id.nav_game;
+	private volatile boolean importDestroyed;
+	private List<ExtraSettingsRepository.PreparedModImport> activeModImports = new ArrayList<>();
+	private final List<String> modImportNotices = new ArrayList<>();
+	private AlertDialog modImportDialog;
+	private boolean directoriesReady;
+	private int pendingPickerRequest;
+	private Intent pendingPickerResult;
+	private Runnable cancelLaunchPreparation;
+	private final Handler startupHandler = new Handler(Looper.getMainLooper());
+	private final Runnable continueStartup = this::continueStartupWhenIdle;
 
 	@Override
 	protected void onCreate(Bundle savedInstanceState) {
@@ -84,31 +131,107 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		repository = new ExtraSettingsRepository(this);
 		payloadManager = new PayloadManager(this);
 		compatPackManager = new CompatPackManager(this);
+		compatReleaseRepository = new CompatPackReleaseRepository(getApplicationContext());
 		gameBodyVersionManager = new GameBodyVersionManager(this);
 		launchProfileManager = new LaunchProfileManager(this);
-		launchProfileManager.bootstrapIfNeeded();
-		repository.ensureAppDirectories();
+		if (savedInstanceState != null) {
+			pendingPickerRequest = savedInstanceState.getInt("pending_picker_request");
+			pendingPickerResult = savedInstanceState.getParcelable("pending_picker_result");
+		}
+		// Resolving the selected roots also bootstraps launch profiles, on the readiness worker.
+		ModInstallReadiness.open(this, repository::ensureAppDirectories, () -> openSettings(savedInstanceState));
+	}
+
+	private void openSettings(Bundle savedInstanceState) {
+		directoriesReady = true;
 		SteamWorkshopDownloadCleaner.maybeRunDailyCleanup(this);
 		installBundledCompatPacksInBackground(false);
 		if (!ExtraSettingsPreferences.isFirstRunSetupCompleted(this)) {
 			showWelcome();
+			deliverPendingPickerResult();
 		} else {
 			showMainShell();
 			maybeLaunchGameFromLauncherIntent(savedInstanceState);
 		}
 	}
 
+	private void deliverPendingPickerResult() {
+		if (pendingPickerResult == null) return;
+		Intent data = pendingPickerResult;
+		pendingPickerResult = null;
+		handlePickerResult(pendingPickerRequest, data);
+	}
+
+	@Override
+	protected void onSaveInstanceState(Bundle outState) {
+		super.onSaveInstanceState(outState);
+		if (pendingPickerResult != null) {
+			outState.putInt("pending_picker_request", pendingPickerRequest);
+			outState.putParcelable("pending_picker_result", pendingPickerResult);
+		}
+	}
+
 	@Override
 	protected void onResume() {
 		super.onResume();
-		if (ExtraSettingsPreferences.isFirstRunSetupCompleted(this) && contentFrame != null) {
-			refreshCurrentScreen();
+		resumed = true;
+		if (directoriesReady && contentFrame != null) {
+			if (currentTabId == R.id.nav_game && homePage != null) {
+				homePage.setPageActive(true);
+			} else {
+				refreshCurrentScreen();
+			}
 			maybeRunCleanExitSteamCloudPush();
 		}
+		updateCompatReleaseDialog();
+		scheduleStartupContinuation();
+	}
+
+	@Override
+	protected void onPause() {
+		resumed = false;
+		compatForegroundGeneration++;
+		startupHandler.removeCallbacks(continueStartup);
+		if (homePage != null) homePage.setPageActive(false);
+		super.onPause();
+	}
+
+	@Override
+	protected void onDestroy() {
+		importDestroyed = true;
+		startupHandler.removeCallbacks(continueStartup);
+		if (compatDownloadCancellation != null) compatDownloadCancellation.cancel();
+		if (compatDownloadDialog != null) compatDownloadDialog.dismiss();
+		if (compatReleaseDialog != null) compatReleaseDialog.dismiss();
+		if (homePage != null) homePage.setPageActive(false);
+		if (modImportDialog != null) modImportDialog.dismiss();
+		discardModImports(activeModImports);
+		super.onDestroy();
+	}
+
+	private boolean isModImportUiUnavailable() {
+		return importDestroyed || isFinishing() || isDestroyed();
+	}
+
+	private void discardModImports(List<ExtraSettingsRepository.PreparedModImport> imports) {
+		MOD_IMPORT_EXECUTOR.execute(() -> {
+			for (ExtraSettingsRepository.PreparedModImport prepared : imports) repository.discardPreparedModImport(prepared);
+		});
+	}
+
+	private void showModImportNotices() {
+		if (!modImportNotices.isEmpty() && !isModImportUiUnavailable()) {
+			modImportDialog = new MaterialAlertDialogBuilder(this)
+				.setTitle(R.string.mod_import_file_notice_title)
+				.setMessage(TextUtils.join("\n\n", modImportNotices))
+				.setPositiveButton(android.R.string.ok, null).show();
+		}
+		modImportNotices.clear();
 	}
 
 	private void showWelcome() {
 		WelcomeSetupPage page = new WelcomeSetupPage(this, repository, this, launchGame -> {
+			maybeCheckCompatOnStartup();
 			if (launchGame) {
 				launchGame();
 			} else {
@@ -119,6 +242,10 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	}
 
 	private void showMainShell() {
+		showMainShell(ExtraSettingsPreferences.getLastSelectedMainTab(this, R.id.nav_game));
+	}
+
+	private void showMainShell(int initialTab) {
 		boolean wideLayout = ExtraSettingsUi.isWideLayout(this);
 		LinearLayout shell = new LinearLayout(this);
 		shell.setOrientation(wideLayout ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
@@ -149,12 +276,12 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		}
 
 		setContentView(shell);
-		int savedTab = ExtraSettingsPreferences.getLastSelectedMainTab(this, R.id.nav_game);
-		if (savedTab != R.id.nav_game && savedTab != R.id.nav_mods && savedTab != R.id.nav_versions && savedTab != R.id.nav_settings && savedTab != R.id.nav_about) {
-			savedTab = R.id.nav_game;
+		if (initialTab != R.id.nav_game && initialTab != R.id.nav_mods && initialTab != R.id.nav_versions && initialTab != R.id.nav_settings && initialTab != R.id.nav_about) {
+			initialTab = R.id.nav_game;
 		}
-		selectNavigationItem(savedTab);
-		openTab(savedTab);
+		selectNavigationItem(initialTab);
+		// A returning picker gets the busy slot before automatic startup operations.
+		deliverPendingPickerResult();
 		maybeRunLaunchUpdateCheck();
 		maybeAutoExtractBundledPayload();
 		maybeRunCleanExitSteamCloudPush();
@@ -195,11 +322,13 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	}
 
 	private void selectNavigationItem(int itemId) {
-		if (bottomNavigationView != null) {
-			bottomNavigationView.setSelectedItemId(itemId);
-		}
-		if (navigationRailView != null) {
-			navigationRailView.setSelectedItemId(itemId);
+		NavigationBarView bar = navigationRailView != null ? navigationRailView : bottomNavigationView;
+		if (bar == null) return;
+		if (bar.getSelectedItemId() == itemId) {
+			// Includes the menu's initially checked item, before it has a page.
+			openTab(itemId);
+		} else {
+			bar.setSelectedItemId(itemId); // The selection listener builds the page.
 		}
 	}
 
@@ -212,43 +341,29 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	}
 
 	private void maybeAutoExtractBundledPayload() {
-		if (bundledPayloadAutoExtractRequested || busy || !payloadManager.hasBundledPayload()) {
-			return;
-		}
-		if (!payloadManager.getStatus().ready) {
-			bundledPayloadAutoExtractRequested = true;
-			requestExtractBundledPayload();
+		if (bundledPayloadAutoExtractRequested) {
 			return;
 		}
 		bundledPayloadAutoExtractRequested = true;
 		bundledPayloadAutoExtractCheckRunning = true;
+		String profileId = launchProfileManager.getSelectedProfileId();
 		new Thread(() -> {
 			try {
-				boolean needsImport = !payloadManager.isCurrentBundledPayloadImported();
-				runOnUiThread(() -> {
+				boolean needsImport = payloadManager.hasBundledPayload()
+					&& (!payloadManager.getStatus().ready || !payloadManager.isCurrentBundledPayloadImported());
+				runOnUiThreadIfActive(() -> {
 					bundledPayloadAutoExtractCheckRunning = false;
-					if (needsImport) {
-						requestExtractBundledPayloadWhenIdle();
-					}
+					pendingBundledPayloadProfile = needsImport && !bundledPayloadImportStarted ? profileId : null;
+					scheduleStartupContinuation();
 				});
 			} catch (Exception exception) {
-				runOnUiThread(() -> bundledPayloadAutoExtractCheckRunning = false);
+				runOnUiThreadIfActive(() -> {
+					bundledPayloadAutoExtractCheckRunning = false;
+					scheduleStartupContinuation();
+				});
 				Log.w(TAG, "Unable to check bundled payload import state.", exception);
 			}
 		}, "sts2-bundled-payload-check").start();
-	}
-
-	private void requestExtractBundledPayloadWhenIdle() {
-		if (isFinishing() || isDestroyed()) {
-			return;
-		}
-		if (busy) {
-			if (contentFrame != null) {
-				contentFrame.postDelayed(this::requestExtractBundledPayloadWhenIdle, 500);
-			}
-			return;
-		}
-		requestExtractBundledPayload();
 	}
 
 	private void maybeLaunchGameFromLauncherIntent(Bundle savedInstanceState) {
@@ -263,72 +378,66 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			return;
 		}
 		pendingLauncherDirectLaunch = true;
-		runPendingLauncherDirectLaunch();
+		scheduleStartupContinuation();
 	}
 
-	private void runPendingLauncherDirectLaunch() {
-		if (!pendingLauncherDirectLaunch || !bundledCompatPackBootstrapFinished || contentFrame == null) {
-			return;
+	private void scheduleStartupContinuation() {
+		startupHandler.removeCallbacks(continueStartup);
+		if (resumed && (pendingBundledPayloadProfile != null || pendingLauncherDirectLaunch || pendingCompatRecommendationLaunch)) {
+			startupHandler.post(continueStartup);
 		}
-		contentFrame.post(() -> {
-			if (!pendingLauncherDirectLaunch || isFinishing() || isDestroyed()) {
-				return;
-			}
-			if (busy || bundledPayloadAutoExtractCheckRunning) {
-				contentFrame.postDelayed(this::runPendingLauncherDirectLaunch, 500);
-				return;
-			}
-			pendingLauncherDirectLaunch = false;
-			pendingCompatRecommendationLaunch = false;
-			launchGame();
-		});
 	}
 
-	private void runPendingCompatRecommendationLaunch() {
-		if (!pendingCompatRecommendationLaunch || !bundledCompatPackBootstrapFinished) {
-			return;
+	private void continueStartupWhenIdle() {
+		if (!resumed || isFinishing() || isDestroyed() || bundledPayloadAutoExtractCheckRunning) return;
+		if (pendingBundledPayloadProfile != null && !pendingBundledPayloadProfile.equals(launchProfileManager.getSelectedProfileId())) {
+			pendingBundledPayloadProfile = null;
 		}
-		View anchor = findViewById(android.R.id.content);
-		if (anchor == null) {
-			return;
-		}
-		anchor.post(() -> {
-			if (!pendingCompatRecommendationLaunch || isFinishing() || isDestroyed()) {
-				return;
-			}
-			if (busy || bundledPayloadAutoExtractCheckRunning) {
-				anchor.postDelayed(this::runPendingCompatRecommendationLaunch, 500);
-				return;
-			}
-			pendingCompatRecommendationLaunch = false;
+		boolean launchReady = bundledCompatPackBootstrapFinished && (pendingLauncherDirectLaunch || pendingCompatRecommendationLaunch);
+		if (pendingBundledPayloadProfile == null && !launchReady) return;
+		if (busy) {
+			startupHandler.postDelayed(continueStartup, 500);
+		} else if (pendingBundledPayloadProfile != null) {
+			requestExtractBundledPayload();
+			scheduleStartupContinuation();
+		} else {
 			launchGame();
-		});
+		}
 	}
 
 	private void openTab(int itemId) {
 		if (contentFrame == null) {
 			return;
 		}
+		if (homePage != null && itemId != R.id.nav_game) homePage.setPageActive(false);
+		if (currentTabId != itemId) compatNavigationGeneration++;
 		currentTabId = itemId;
 		ExtraSettingsPreferences.setLastSelectedMainTab(this, itemId);
 		View page;
 		if (itemId == R.id.nav_mods) {
 			page = new ModsPage(this, repository, this).build();
 		} else if (itemId == R.id.nav_versions) {
-			page = new GameVersionManagerPage(this, this).build();
+			page = new GameVersionManagerPage(this, this, compatReleaseRepository, () -> compatReleaseIndex).build();
 		} else if (itemId == R.id.nav_settings) {
 			page = new SettingsPage(this, repository, this).build();
 		} else if (itemId == R.id.nav_about) {
 			page = new AboutPage(this, this).build();
 		} else {
-			page = new GamePage(this, repository, this).build();
+			if (homePage == null) homePage = new GamePage(this, repository, this);
+			page = homePage.build();
+			if (page.getParent() == contentFrame) return;
 		}
 		contentFrame.removeAllViews();
 		contentFrame.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+		if (itemId == R.id.nav_game) homePage.setPageActive(resumed);
 	}
 
 	@Override
 	public void launchGame() {
+		if (busy) return;
+		// A manual click is also a launch request; do not replay a queued automatic click.
+		pendingLauncherDirectLaunch = false;
+		pendingCompatRecommendationLaunch = false;
 		preLaunchLocalSnapshotCreated = false;
 		try {
 			LaunchProfileManager.LaunchProfile selectedProfile = launchProfileManager.getSelectedProfile();
@@ -349,6 +458,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 				showCompatDisabledLaunchWarning();
 				return;
 			}
+			launchProfileManager.refreshAutomaticOfflineCompatSelection();
 			CompatPackManager.CompatPack selectedCompatPack = compatPackManager.getSelectedPack();
 			if (selectedCompatPack == null || !selectedCompatPack.ready) {
 				if (!bundledCompatPackBootstrapFinished) {
@@ -356,7 +466,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 					showMessage(getString(R.string.status_checking_compat_recommendation));
 					return;
 				}
-				showMissingCompatPackSheet(payloadStatus);
+				showMissingCompatPackSheet(payloadStatus, selectedProfile);
 				return;
 			}
 			if (!compatPackManager.isPackCompatibleWithPayload(selectedCompatPack, payloadStatus.manifest)) {
@@ -364,7 +474,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 				return;
 			}
 			if (compatPackManager.requiresOfflineBootstrapApproval(selectedCompatPack, payloadStatus.manifest)) {
-				showOfflineBootstrapLaunchWarning(payloadStatus, selectedCompatPack);
+				showOfflineBootstrapLaunchWarning(payloadStatus, selectedCompatPack, selectedProfile);
 				return;
 			}
 			prepareAndStartGameAfterOptionalSteamCloudPull();
@@ -405,7 +515,6 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
 		intent.addCategory(Intent.CATEGORY_OPENABLE);
 		intent.setType("*/*");
-		intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/octet-stream" });
 		startActivityForResult(intent, REQUEST_IMPORT_GAME_PAYLOAD);
 	}
 
@@ -414,6 +523,8 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		if (busy) {
 			return;
 		}
+		bundledPayloadImportStarted = true;
+		pendingBundledPayloadProfile = null;
 		runPayloadImportOperation(null, true);
 	}
 
@@ -533,27 +644,12 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			CompatPackManager.CompatPack initialCompatPack = profile == null ? findBestCompatPackForPayload(selectedPayload[0]) : findCompatPackById(compatPackManager.listInstalledPacks(), profile.compatPackId, profile.compatTargetId);
 			final String[] selectedCompatPackId = new String[] { initialCompatPack == null ? (profile == null ? "" : profile.compatPackId) : initialCompatPack.packId };
 			final String[] selectedCompatTargetId = new String[] { initialCompatPack == null ? (profile == null ? "" : profile.compatTargetId) : initialCompatPack.targetId };
+			final String[] selectedCompatSource = new String[] { profile == null ? LaunchProfileManager.COMPAT_SELECTION_AUTO : null };
 			final MaterialButton[] compatButtonRef = new MaterialButton[1];
 
 			BottomSheetDialog dialog = new BottomSheetDialog(this);
 			LinearLayout content = ExtraSettingsUi.vertical(this);
 			content.setPadding(ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 12), ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 32));
-			GradientDrawable background = new GradientDrawable();
-			background.setColor(ExtraSettingsUi.COLOR_SURFACE_CONTAINER);
-			float radius = ExtraSettingsUi.dp(this, 28);
-			background.setCornerRadii(new float[] { radius, radius, radius, radius, 0, 0, 0, 0 });
-			content.setBackground(background);
-
-			View handle = new View(this);
-			GradientDrawable handleBackground = new GradientDrawable();
-			handleBackground.setColor(Color.argb(104, 202, 196, 208));
-			handleBackground.setCornerRadius(ExtraSettingsUi.dp(this, 2));
-			handle.setBackground(handleBackground);
-			LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(ExtraSettingsUi.dp(this, 32), ExtraSettingsUi.dp(this, 4));
-			handleParams.gravity = Gravity.CENTER_HORIZONTAL;
-			handleParams.bottomMargin = ExtraSettingsUi.dp(this, 24);
-			content.addView(handle, handleParams);
-
 			content.addView(ExtraSettingsUi.text(this, profile == null ? R.string.create_launch_profile_title : R.string.edit_launch_profile_title, 22, ExtraSettingsUi.COLOR_ON_SURFACE, android.graphics.Typeface.BOLD));
 
 			EditText nameInput = new EditText(this);
@@ -565,12 +661,15 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			ExtraSettingsUi.addSmallSpacing(content, nameInput);
 
 			MaterialButton selectPayload = ExtraSettingsUi.outlineButton(this, R.string.launch_profile_select_payload_title, R.drawable.ic_folder_24);
+			selectPayload.setSingleLine(false);
+			selectPayload.setEllipsize(null);
 			selectPayload.setText(getString(R.string.launch_profile_select_payload_button, launchProfilePayloadLabel(profile, selectedPayload[0])));
 			selectPayload.setOnClickListener(v -> showLaunchProfilePayloadPicker(selectedPayload[0], picked -> {
 				selectedPayload[0] = picked;
 				CompatPackManager.CompatPack pickedCompat = findBestCompatPackForPayload(picked);
 				selectedCompatPackId[0] = pickedCompat == null ? "" : pickedCompat.packId;
 				selectedCompatTargetId[0] = pickedCompat == null ? "" : pickedCompat.targetId;
+				selectedCompatSource[0] = LaunchProfileManager.COMPAT_SELECTION_AUTO;
 				selectPayload.setText(getString(R.string.launch_profile_select_payload_button, picked.label));
 				if (compatButtonRef[0] != null) {
 					setLaunchProfileCompatButtonText(compatButtonRef[0], selectedCompatPackId[0], selectedCompatTargetId[0]);
@@ -583,11 +682,14 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			ExtraSettingsUi.addSmallSpacing(content, selectPayload);
 
 			MaterialButton selectCompat = ExtraSettingsUi.outlineButton(this, R.string.launch_profile_select_compat_title, R.drawable.ic_extension_24);
+			selectCompat.setSingleLine(false);
+			selectCompat.setEllipsize(null);
 			compatButtonRef[0] = selectCompat;
 			setLaunchProfileCompatButtonText(selectCompat, selectedCompatPackId[0], selectedCompatTargetId[0]);
 			selectCompat.setOnClickListener(v -> showLaunchProfileCompatPicker(selectedCompatPackId[0], selectedCompatTargetId[0], selectedPayload[0], picked -> {
 				selectedCompatPackId[0] = picked.packId;
 				selectedCompatTargetId[0] = picked.targetId;
+				selectedCompatSource[0] = LaunchProfileManager.COMPAT_SELECTION_MANUAL;
 				setLaunchProfileCompatButtonText(selectCompat, selectedCompatPackId[0], selectedCompatTargetId[0]);
 			}));
 			ExtraSettingsUi.addSmallSpacing(content, selectCompat);
@@ -647,12 +749,12 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 						if (selectedPayload[0] == null || !selectedPayload[0].ready) {
 							throw new IllegalStateException(getString(R.string.launch_profile_payload_missing));
 						}
-						launchProfileManager.createProfile(selectedPayload[0].id, name, saveMode, modsMode, selectedCompatPackId[0], selectedCompatTargetId[0], true);
+						launchProfileManager.createProfile(selectedPayload[0].id, name, saveMode, modsMode, selectedCompatPackId[0], selectedCompatTargetId[0], selectedCompatSource[0], true);
 						repository.ensureAppDirectories();
 						return getString(R.string.status_create_launch_profile_done);
 					}
 					String updatedPayloadId = selectedPayload[0] == null ? profile.payloadId : selectedPayload[0].id;
-					launchProfileManager.updateProfile(profile.id, updatedPayloadId, name, saveMode, modsMode, selectedCompatPackId[0], selectedCompatTargetId[0]);
+					launchProfileManager.updateProfile(profile.id, updatedPayloadId, name, saveMode, modsMode, selectedCompatPackId[0], selectedCompatTargetId[0], selectedCompatSource[0]);
 					repository.ensureAppDirectories();
 					return getString(R.string.status_update_launch_profile_done);
 				});
@@ -663,7 +765,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			buttons.addView(ok, okParams);
 			ExtraSettingsUi.addSmallSpacing(content, buttons);
 
-			dialog.setContentView(content);
+			ScrollableBottomSheet.setContent(dialog, content);
 			dialog.show();
 		} catch (Exception exception) {
 			showError(exception);
@@ -919,7 +1021,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	@Override
 	public void openSteamAccount() {
 		try {
-			startActivity(new Intent(this, SteamAccountActivity.class));
+			startActivityForResult(new Intent(this, SteamAccountActivity.class), REQUEST_STEAM_PAYLOAD_RESULT);
 		} catch (Exception exception) {
 			showError(exception);
 		}
@@ -940,7 +1042,20 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		if (resultCode != RESULT_OK || data == null) {
 			return;
 		}
-		if (requestCode == REQUEST_EXPORT_SAVE && data.getData() != null) {
+		// Android can redeliver the picker's result to a recreated Activity before it resumes.
+		if (!directoriesReady) {
+			pendingPickerRequest = requestCode;
+			pendingPickerResult = data;
+			return;
+		}
+		handlePickerResult(requestCode, data);
+	}
+
+	private void handlePickerResult(int requestCode, Intent data) {
+		if (requestCode == REQUEST_STEAM_PAYLOAD_RESULT) {
+			refreshCurrentScreen();
+			maybeCheckCompatAfterPayloadImport();
+		} else if (requestCode == REQUEST_EXPORT_SAVE && data.getData() != null) {
 			Uri uri = data.getData();
 			runAsyncOperation(getString(R.string.status_busy_export_save), () -> {
 				repository.exportSaveZip(uri);
@@ -981,103 +1096,130 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 	}
 
 	private void prepareModImportsWithConflictDialogs(List<Uri> uris) {
-		if (busy || uris == null || uris.isEmpty()) {
-			return;
-		}
+		if (busy || uris == null || uris.isEmpty() || isModImportUiUnavailable()) return;
 		busy = true;
+		modImportNotices.clear();
 		showMessage(getString(R.string.status_busy_import_mod));
-		new Thread(() -> {
+		MOD_IMPORT_EXECUTOR.execute(() -> {
 			List<ExtraSettingsRepository.PreparedModImport> preparedImports = new ArrayList<>();
 			try {
 				for (Uri uri : uris) {
+					if (importDestroyed) break;
 					preparedImports.add(repository.prepareModImport(uri));
 				}
 				runOnUiThread(() -> {
-					busy = false;
+					if (isModImportUiUnavailable()) {
+						discardModImports(preparedImports);
+						return;
+					}
+					activeModImports = preparedImports;
 					handlePreparedModImports(preparedImports, 0, 0, "");
 				});
 			} catch (Exception exception) {
-				for (ExtraSettingsRepository.PreparedModImport preparedImport : preparedImports) {
-					repository.discardPreparedModImport(preparedImport);
-				}
+				for (ExtraSettingsRepository.PreparedModImport prepared : preparedImports) repository.discardPreparedModImport(prepared);
 				runOnUiThread(() -> {
 					busy = false;
-					showError(exception);
+					if (!isModImportUiUnavailable()) showError(exception);
 				});
 			}
-		}, "sts2-mod-import-prepare").start();
+		});
 	}
 
 	private void handlePreparedModImports(List<ExtraSettingsRepository.PreparedModImport> imports, int index, int importedCount, String lastName) {
+		if (isModImportUiUnavailable()) {
+			discardModImports(imports);
+			return;
+		}
 		if (index >= imports.size()) {
+			busy = false;
+			activeModImports = new ArrayList<>();
 			refreshCurrentScreen();
-			if (importedCount == 1 && lastName != null && !lastName.isEmpty()) {
+			if (importedCount == 1 && !TextUtils.isEmpty(lastName)) {
 				showMessage(getString(R.string.status_import_mod_done) + " " + lastName);
 			} else if (importedCount > 0) {
 				showMessage(getString(R.string.status_import_mod_done_count, importedCount));
 			} else {
 				showMessage(getString(R.string.status_import_mod_cancelled));
 			}
+			showModImportNotices();
 			return;
 		}
-		ExtraSettingsRepository.PreparedModImport preparedImport = imports.get(index);
-		List<ExtraSettingsRepository.ModImportConflict> currentConflicts = repository.findCurrentImportConflicts(preparedImport);
-		if (currentConflicts.isEmpty()) {
-			handlePreparedModImportPathConflicts(imports, index, importedCount, lastName, false, currentConflicts);
-			return;
-		}
-		showModImportConflictDialog(preparedImport, currentConflicts,
-			() -> {
-				repository.discardPreparedModImport(preparedImport);
-				handlePreparedModImports(imports, index + 1, importedCount, lastName);
-			},
-			() -> handlePreparedModImportPathConflicts(imports, index, importedCount, lastName, true, currentConflicts),
-			() -> {
-				repository.discardPreparedModImport(preparedImport);
-				handlePreparedModImports(imports, index + 1, importedCount, lastName);
-			});
+		ExtraSettingsRepository.PreparedModImport prepared = imports.get(index);
+		MOD_IMPORT_EXECUTOR.execute(() -> {
+			try {
+				List<ExtraSettingsRepository.ModImportConflict> conflicts = repository.findCurrentImportConflicts(prepared);
+				runOnUiThread(() -> {
+					if (isModImportUiUnavailable()) return;
+					if (conflicts.isEmpty()) {
+						handlePreparedModImportPathConflicts(imports, index, importedCount, lastName, false, conflicts);
+					} else {
+						Runnable skip = () -> skipPreparedModImport(imports, index, importedCount, lastName);
+						showModImportConflictDialog(prepared, conflicts, skip,
+							() -> handlePreparedModImportPathConflicts(imports, index, importedCount, lastName, true, conflicts), skip);
+					}
+				});
+			} catch (Exception exception) {
+				failModImports(imports, exception);
+			}
+		});
+	}
+
+	private void skipPreparedModImport(List<ExtraSettingsRepository.PreparedModImport> imports, int index, int importedCount, String lastName) {
+		discardModImports(java.util.Collections.singletonList(imports.get(index)));
+		handlePreparedModImports(imports, index + 1, importedCount, lastName);
 	}
 
 	private void handlePreparedModImportPathConflicts(List<ExtraSettingsRepository.PreparedModImport> imports, int index, int importedCount, String lastName, boolean replaceExistingConflicts, List<ExtraSettingsRepository.ModImportConflict> confirmedIdConflicts) {
-		ExtraSettingsRepository.PreparedModImport preparedImport = imports.get(index);
-		List<ExtraSettingsRepository.ModImportPathConflict> pathConflicts = repository.findCurrentImportPathConflicts(preparedImport, replaceExistingConflicts ? confirmedIdConflicts : new ArrayList<>());
-		if (pathConflicts.isEmpty()) {
-			commitPreparedModImport(imports, index, importedCount, lastName, replaceExistingConflicts, false);
-			return;
-		}
-		showModImportPathConflictDialog(preparedImport, pathConflicts,
-			() -> {
-				repository.discardPreparedModImport(preparedImport);
-				handlePreparedModImports(imports, index + 1, importedCount, lastName);
-			},
-			() -> commitPreparedModImport(imports, index, importedCount, lastName, replaceExistingConflicts, true),
-			() -> {
-				repository.discardPreparedModImport(preparedImport);
-				handlePreparedModImports(imports, index + 1, importedCount, lastName);
-			});
+		ExtraSettingsRepository.PreparedModImport prepared = imports.get(index);
+		MOD_IMPORT_EXECUTOR.execute(() -> {
+			try {
+				List<ExtraSettingsRepository.ModImportPathConflict> conflicts = repository.findCurrentImportPathConflicts(prepared, replaceExistingConflicts ? confirmedIdConflicts : new ArrayList<>());
+				runOnUiThread(() -> {
+					if (isModImportUiUnavailable()) return;
+					if (conflicts.isEmpty()) {
+						commitPreparedModImport(imports, index, importedCount, lastName, replaceExistingConflicts, false);
+					} else {
+						Runnable skip = () -> skipPreparedModImport(imports, index, importedCount, lastName);
+						showModImportPathConflictDialog(prepared, conflicts, skip,
+							() -> commitPreparedModImport(imports, index, importedCount, lastName, replaceExistingConflicts, true), skip);
+					}
+				});
+			} catch (Exception exception) {
+				failModImports(imports, exception);
+			}
+		});
+	}
+
+	private void failModImports(List<ExtraSettingsRepository.PreparedModImport> imports, Exception exception) {
+		for (ExtraSettingsRepository.PreparedModImport prepared : imports) repository.discardPreparedModImport(prepared);
+		runOnUiThread(() -> {
+			busy = false;
+			activeModImports = new ArrayList<>();
+			if (!isModImportUiUnavailable()) {
+				refreshCurrentScreen();
+				showError(exception);
+				showModImportNotices();
+			}
+		});
 	}
 
 	private void commitPreparedModImport(List<ExtraSettingsRepository.PreparedModImport> imports, int index, int importedCount, String lastName, boolean replaceExistingConflicts, boolean allowPathConflicts) {
-		if (busy) {
-			return;
-		}
-		ExtraSettingsRepository.PreparedModImport preparedImport = imports.get(index);
-		busy = true;
-		showMessage(getString(R.string.status_busy_import_mod));
-		new Thread(() -> {
+		if (isModImportUiUnavailable()) return;
+		ExtraSettingsRepository.PreparedModImport prepared = imports.get(index);
+		MOD_IMPORT_EXECUTOR.execute(() -> {
 			try {
-				String importedName = repository.commitPreparedModImport(preparedImport, replaceExistingConflicts, allowPathConflicts);
+				if (importDestroyed) return;
+				String importedName = repository.commitPreparedModImport(prepared, replaceExistingConflicts, allowPathConflicts);
+				String notice = prepared.getFileNotice();
 				runOnUiThread(() -> {
-					busy = false;
+					if (isModImportUiUnavailable()) return;
+					if (!TextUtils.isEmpty(notice)) modImportNotices.add(importedName + "\n" + notice);
 					handlePreparedModImports(imports, index + 1, importedCount + 1, importedName);
 				});
 			} catch (Exception exception) {
-				runOnUiThread(() -> {
-					busy = false;
-					showError(exception);
-				});
+				failModImports(imports, exception);
 			}
-		}, "sts2-mod-import-commit").start();
+		});
 	}
 
 	private void showModImportConflictDialog(ExtraSettingsRepository.PreparedModImport preparedImport, List<ExtraSettingsRepository.ModImportConflict> conflicts, Runnable keepOriginal, Runnable useNew, Runnable cancelImport) {
@@ -1086,6 +1228,14 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		content.setPadding(ExtraSettingsUi.dp(this, 4), ExtraSettingsUi.dp(this, 8), ExtraSettingsUi.dp(this, 4), 0);
 		TextView message = ExtraSettingsUi.body(this, getString(R.string.mod_import_conflict_message));
 		content.addView(message);
+		content.addView(ExtraSettingsUi.body(this, getString(R.string.mod_import_replacement_notice)));
+		if (preparedImport.fullPackage) {
+			MaterialCheckBox fullUpdate = new MaterialCheckBox(this);
+			fullUpdate.setText(R.string.mod_import_replace_tracked_files);
+			fullUpdate.setChecked(preparedImport.isReplaceTrackedFiles());
+			fullUpdate.setOnCheckedChangeListener((button, checked) -> preparedImport.setReplaceTrackedFiles(checked));
+			content.addView(fullUpdate);
+		}
 		for (ExtraSettingsRepository.ModImportConflict conflict : conflicts) {
 			TextView conflictTitle = ExtraSettingsUi.text(this, getString(R.string.mod_import_conflict_id_format, conflict.modId), 15, ExtraSettingsUi.COLOR_ON_SURFACE, android.graphics.Typeface.BOLD);
 			LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1098,7 +1248,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		}
 		ScrollView scrollView = new ScrollView(this);
 		scrollView.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-		new MaterialAlertDialogBuilder(this)
+		modImportDialog = new MaterialAlertDialogBuilder(this)
 			.setTitle(R.string.mod_import_conflict_title)
 			.setView(scrollView)
 			.setNegativeButton(R.string.mod_import_conflict_keep_original, (dialog, which) -> keepOriginal.run())
@@ -1136,7 +1286,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		}
 		ScrollView scrollView = new ScrollView(this);
 		scrollView.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-		new MaterialAlertDialogBuilder(this)
+		modImportDialog = new MaterialAlertDialogBuilder(this)
 			.setTitle(R.string.mod_import_path_conflict_title)
 			.setView(scrollView)
 			.setNegativeButton(R.string.mod_import_path_conflict_keep_installed, (dialog, which) -> keepInstalled.run())
@@ -1194,6 +1344,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 					busy = false;
 					progressDialog.dismiss();
 					refreshCurrentScreen();
+					if (!bundled) maybeCheckCompatAfterPayloadImport();
 					showMessage(getString(R.string.status_import_game_payload_done, status.shortVersionLabel()));
 				});
 			} catch (Exception exception) {
@@ -1226,8 +1377,10 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			.show();
 	}
 
-	private void showMissingCompatPackSheet(PayloadManager.Status payloadStatus) {
-		CompatRecommendation recommendation = findCompatRecommendation(payloadStatus);
+	private void showMissingCompatPackSheet(PayloadManager.Status payloadStatus, LaunchProfileManager.LaunchProfile profile) {
+		List<CompatPackManager.CompatPack> installedPacks = compatPackManager.listInstalledPacks();
+		CompatRecommendation recommendation = findCompatRecommendation(payloadStatus, installedPacks);
+		CompatLaunchSelection selection = new CompatLaunchSelection(profile, payloadStatus);
 		BottomSheetDialog dialog = new BottomSheetDialog(this);
 		dialog.setOnShowListener(unused -> {
 			if (dialog.getWindow() != null) {
@@ -1237,22 +1390,6 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 
 		LinearLayout content = ExtraSettingsUi.vertical(this);
 		content.setPadding(ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 12), ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 32));
-		GradientDrawable background = new GradientDrawable();
-		background.setColor(ExtraSettingsUi.COLOR_SURFACE_CONTAINER);
-		float radius = ExtraSettingsUi.dp(this, 28);
-		background.setCornerRadii(new float[] { radius, radius, radius, radius, 0, 0, 0, 0 });
-		content.setBackground(background);
-
-		View handle = new View(this);
-		GradientDrawable handleBackground = new GradientDrawable();
-		handleBackground.setColor(Color.argb(104, 202, 196, 208));
-		handleBackground.setCornerRadius(ExtraSettingsUi.dp(this, 2));
-		handle.setBackground(handleBackground);
-		LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(ExtraSettingsUi.dp(this, 32), ExtraSettingsUi.dp(this, 4));
-		handleParams.gravity = Gravity.CENTER_HORIZONTAL;
-		handleParams.bottomMargin = ExtraSettingsUi.dp(this, 24);
-		content.addView(handle, handleParams);
-
 		content.addView(ExtraSettingsUi.text(this, R.string.launch_compat_recommendation_sheet_title, 22, ExtraSettingsUi.COLOR_ON_SURFACE, android.graphics.Typeface.BOLD));
 		TextView introduction = ExtraSettingsUi.body(this, R.string.launch_compat_recommendation_sheet_message);
 		LinearLayout.LayoutParams introductionParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1264,6 +1401,10 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		LinearLayout.LayoutParams gameIdentityParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
 		gameIdentityParams.topMargin = ExtraSettingsUi.dp(this, 10);
 		content.addView(gameIdentity, gameIdentityParams);
+		LinearLayout online = ExtraSettingsUi.vertical(this);
+		if (recommendation == null || recommendation.kind == CompatRecommendationKind.OFFLINE) {
+			ExtraSettingsUi.addSmallSpacing(content, online);
+		}
 
 		View recommendationCard = recommendation == null
 			? buildNoCompatRecommendationCard()
@@ -1283,13 +1424,17 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 				: R.string.launch_compat_use_recommendation;
 			MaterialButton useRecommendation = ExtraSettingsUi.filledButton(this, useLabel, R.drawable.ic_check_circle_24);
 			useRecommendation.setAllCaps(false);
+			useRecommendation.setSingleLine(false);
+			useRecommendation.setEllipsize(null);
 			useRecommendation.setMinHeight(ExtraSettingsUi.dp(this, 48));
-			useRecommendation.setOnClickListener(v -> applyCompatRecommendationAndContinue(dialog, recommendation));
+			useRecommendation.setOnClickListener(v -> applyCompatRecommendationAndContinue(dialog, recommendation, selection));
 			actions.addView(useRecommendation, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 		}
 
 		MaterialButton manage = ExtraSettingsUi.outlineButton(this, R.string.launch_compat_open_management, R.drawable.ic_layers_24);
 		manage.setAllCaps(false);
+		manage.setSingleLine(false);
+		manage.setEllipsize(null);
 		manage.setMinHeight(ExtraSettingsUi.dp(this, 48));
 		manage.setOnClickListener(v -> {
 			dialog.dismiss();
@@ -1299,15 +1444,15 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		manageParams.topMargin = recommendation == null ? 0 : ExtraSettingsUi.dp(this, 10);
 		actions.addView(manage, manageParams);
 
-		dialog.setContentView(content);
+		ScrollableBottomSheet.setContent(dialog, content);
 		dialog.show();
+		observeCompatLaunchDialog(dialog, online, selection, payloadStatus, installedPacks, false);
 	}
 
-	private CompatRecommendation findCompatRecommendation(PayloadManager.Status payloadStatus) {
+	private CompatRecommendation findCompatRecommendation(PayloadManager.Status payloadStatus, List<CompatPackManager.CompatPack> installedPacks) {
 		if (payloadStatus == null || payloadStatus.manifest == null) {
 			return null;
 		}
-		List<CompatPackManager.CompatPack> installedPacks = compatPackManager.listInstalledPacks();
 		List<CompatPackManager.CompatPack> fullPacks = new ArrayList<>();
 		List<CompatPackManager.CompatPack> offlinePacks = new ArrayList<>();
 		for (CompatPackManager.CompatPack pack : installedPacks) {
@@ -1458,37 +1603,96 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		return getString(R.string.unknown);
 	}
 
-	private void applyCompatRecommendationAndContinue(BottomSheetDialog dialog, CompatRecommendation recommendation) {
-		if (busy || recommendation == null || recommendation.pack == null) {
-			return;
-		}
-		busy = true;
-		dialog.dismiss();
-		showMessage(getString(R.string.status_applying_compat_recommendation));
-		new Thread(() -> {
-			try {
-				compatPackManager.selectPack(recommendation.pack.packId, recommendation.pack.targetId);
-				runOnUiThread(() -> {
-					busy = false;
-					refreshCurrentScreen();
-					launchGame();
-				});
-			} catch (Exception exception) {
-				runOnUiThread(() -> {
-					busy = false;
-					showError(exception);
-				});
+	private void applyCompatRecommendationAndContinue(Dialog dialog, CompatRecommendation recommendation, CompatLaunchSelection selection) {
+		if (busy || !dialog.isShowing()) return;
+		LaunchProfileManager.LaunchProfile current = selection.current(null, null);
+		if (current == null) return;
+		try {
+			CompatPackManager.CompatPack pack = recommendation.pack;
+			boolean ready = compatPackManager.listInstalledPacks().stream().anyMatch(installed -> installed.ready
+				&& installed.packId.equals(pack.packId) && installed.targetId.equals(pack.targetId)
+				&& compatPackManager.isPackCompatibleWithPayload(installed, current.payload.manifest));
+			if (!ready) {
+				dialog.dismiss();
+				if (selection.current(null, null) != null) launchGame();
+				return;
 			}
-		}, "sts2-apply-compat-recommendation").start();
+			bindCompatAndLaunch(dialog, selection, pack, null, null);
+		} catch (Exception exception) {
+			showError(exception);
+		}
+	}
+
+	private boolean bindCompatAndLaunch(Dialog dialog, CompatLaunchSelection selection, CompatPackManager.CompatPack pack,
+			CompatPackRelease release, CompatPackReleaseTarget target) throws Exception {
+		if (!selection.isCurrentScreen()) return false;
+		boolean bound = launchProfileManager.updateSelectedProfileCompatIf(selection.profile.id,
+			current -> selection.matches(current, release, target), pack.packId, pack.targetId, LaunchProfileManager.COMPAT_SELECTION_AUTO);
+		if (!bound) return false;
+		dialog.dismiss();
+		refreshCurrentScreen();
+		if (selection.isCurrentScreen()) {
+			LaunchProfileManager.LaunchProfile current = launchProfileManager.getSelectedProfile();
+			if (selection.sameProfileAndPayload(current) && pack.packId.equals(current.compatPackId)
+				&& pack.targetId.equals(current.compatTargetId)
+				&& LaunchProfileManager.COMPAT_SELECTION_AUTO.equals(current.compatSelectionSource)) launchGame();
+		}
+		return true;
+	}
+
+	private final class CompatLaunchSelection {
+		private final LaunchProfileManager.LaunchProfile profile;
+		private final int tab = currentTabId;
+		private final long navigation = compatNavigationGeneration;
+		private final long versionTab = GameVersionManagerPage.tabGeneration();
+
+		CompatLaunchSelection(LaunchProfileManager.LaunchProfile profile, PayloadManager.Status payload) {
+			this.profile = profile != null && profile.payload != null && profile.payload.gameDir.equals(payload.gameDir) ? profile : null;
+		}
+
+		boolean isCurrentScreen() {
+			return !isFinishing() && !isDestroyed() && tab == currentTabId && navigation == compatNavigationGeneration
+				&& (tab != R.id.nav_versions || versionTab == GameVersionManagerPage.tabGeneration())
+				&& profile != null && profile.id.equals(launchProfileManager.getSelectedProfileId());
+		}
+
+		LaunchProfileManager.LaunchProfile current(CompatPackRelease release, CompatPackReleaseTarget target) {
+			if (!isCurrentScreen()) return null;
+			LaunchProfileManager.LaunchProfile current = launchProfileManager.getSelectedProfile();
+			return matches(current, release, target) ? current : null;
+		}
+
+		boolean sameProfileAndPayload(LaunchProfileManager.LaunchProfile current) {
+			return current != null && current.ready && current.payload != null && profile.id.equals(current.id)
+				&& profile.createdAtUnix == current.createdAtUnix && profile.displayName.equals(current.displayName)
+				&& profile.saveMode.equals(current.saveMode) && profile.modsMode.equals(current.modsMode)
+				&& profile.payloadId.equals(current.payloadId)
+				&& profile.payload.installedAtUnix == current.payload.installedAtUnix
+				&& profile.payload.version.equals(current.payload.version) && profile.payload.commit.equals(current.payload.commit)
+				&& profile.payload.sts2DllSha256.equals(current.payload.sts2DllSha256)
+				&& profile.payload.pckSha256.equals(current.payload.pckSha256);
+		}
+
+		boolean matches(LaunchProfileManager.LaunchProfile current, CompatPackRelease release, CompatPackReleaseTarget target) {
+			if (!sameProfileAndPayload(current) || !compatPackManager.isCompatPackEnabled()) return false;
+			boolean sameBinding = profile.compatSelectionSource.equals(current.compatSelectionSource)
+				&& profile.compatPackId.equals(current.compatPackId) && profile.compatTargetId.equals(current.compatTargetId);
+			// A verified install may itself resolve the exact AUTO binding this action requested.
+			boolean upgradedByInstall = release != null && target != null
+				&& LaunchProfileManager.COMPAT_SELECTION_AUTO.equals(profile.compatSelectionSource)
+				&& LaunchProfileManager.COMPAT_SELECTION_AUTO.equals(current.compatSelectionSource)
+				&& release.packId.equals(current.compatPackId) && target.targetId.equals(current.compatTargetId);
+			return sameBinding || upgradedByInstall;
+		}
 	}
 
 	private void openCompatPackManagement() {
 		GameVersionManagerPage.selectCompatTab();
 		if (contentFrame == null) {
-			showMainShell();
+			showMainShell(R.id.nav_versions);
+			return;
 		}
 		selectNavigationItem(R.id.nav_versions);
-		openTab(R.id.nav_versions);
 	}
 
 	private void showCompatDisabledLaunchWarning() {
@@ -1524,7 +1728,8 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			.show();
 	}
 
-	private void showOfflineBootstrapLaunchWarning(PayloadManager.Status payloadStatus, CompatPackManager.CompatPack selectedCompatPack) {
+	private void showOfflineBootstrapLaunchWarning(PayloadManager.Status payloadStatus, CompatPackManager.CompatPack selectedCompatPack,
+			LaunchProfileManager.LaunchProfile profile) {
 		String payloadVersion = compatPackManager.getPayloadVersion(payloadStatus.manifest);
 		if (TextUtils.isEmpty(payloadVersion)) {
 			payloadVersion = payloadStatus.shortVersionLabel();
@@ -1556,18 +1761,499 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			positiveLabel = R.string.launch_offline_bootstrap_confirm;
 		}
 
-		new MaterialAlertDialogBuilder(this)
+		// Keep every choice reachable even when probe details need most of the dialog height.
+		LinearLayout content = ExtraSettingsUi.vertical(this);
+		content.setPadding(ExtraSettingsUi.dp(this, 24), 0, ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 8));
+		content.addView(ExtraSettingsUi.body(this, message));
+		AlertDialog warningDialog = ExtraSettingsUi.scrollableDialog(this, content)
 			.setTitle(title)
-			.setMessage(message)
 			.setNegativeButton(android.R.string.cancel, null)
-			.setNeutralButton(R.string.version_manager_tab_profiles, (dialog, which) -> {
-				GameVersionManagerPage.selectProfilesTab();
-				openVersionsTab();
-			})
-			.setPositiveButton(positiveLabel, (dialog, which) -> {
-				compatPackManager.approveOfflineBootstrap(selectedCompatPack, payloadStatus.manifest);
-				prepareAndStartGameAfterOptionalSteamCloudPull();
-			})
+			.create();
+		List<CompatPackManager.CompatPack> installedPacks = compatPackManager.listInstalledPacks();
+		CompatRecommendation recommendation = findCompatRecommendation(payloadStatus, installedPacks);
+		CompatLaunchSelection selection = new CompatLaunchSelection(profile, payloadStatus);
+		LinearLayout online = ExtraSettingsUi.vertical(this);
+		if (recommendation != null && recommendation.kind != CompatRecommendationKind.OFFLINE) {
+			MaterialButton switchPack = ExtraSettingsUi.filledButton(this, R.string.launch_offline_bootstrap_switch_matching, R.drawable.ic_check_circle_24);
+			switchPack.setText(getString(R.string.launch_offline_bootstrap_switch_matching, compatRecommendationVersions(recommendation.pack)));
+			switchPack.setAllCaps(false);
+			switchPack.setSingleLine(false);
+			switchPack.setMinHeight(ExtraSettingsUi.dp(this, 48));
+			switchPack.setOnClickListener(view -> applyCompatRecommendationAndContinue(warningDialog, recommendation, selection));
+			ExtraSettingsUi.addSmallSpacing(content, switchPack);
+		} else {
+			ExtraSettingsUi.addSmallSpacing(content, online);
+		}
+		MaterialButton useOffline = ExtraSettingsUi.outlineButton(this, positiveLabel, 0);
+		useOffline.setAllCaps(false);
+		useOffline.setSingleLine(false);
+		useOffline.setOnClickListener(view -> {
+			if (busy || selection.current(null, null) == null || !warningDialog.isShowing()) return;
+			warningDialog.dismiss();
+			compatPackManager.approveOfflineBootstrap(selectedCompatPack, payloadStatus.manifest);
+			prepareAndStartGameAfterOptionalSteamCloudPull();
+		});
+		ExtraSettingsUi.addSmallSpacing(content, useOffline);
+		MaterialButton editProfile = ExtraSettingsUi.outlineButton(this, R.string.version_manager_tab_profiles, 0);
+		editProfile.setAllCaps(false);
+		editProfile.setSingleLine(false);
+		editProfile.setOnClickListener(view -> {
+			warningDialog.dismiss();
+			GameVersionManagerPage.selectProfilesTab();
+			openVersionsTab();
+		});
+		ExtraSettingsUi.addSmallSpacing(content, editProfile);
+		warningDialog.show();
+		observeCompatLaunchDialog(warningDialog, online, selection, payloadStatus, installedPacks, true);
+	}
+
+	private void finishCompatBootstrap(boolean installed) {
+		bundledCompatPackBootstrapFinished = true;
+		if (installed && resumed) refreshCurrentScreen();
+		maybeCheckCompatOnStartup();
+		scheduleStartupContinuation();
+	}
+
+	private void maybeCheckCompatOnStartup() {
+		if (compatImportCheckPending) maybeCheckCompatAfterPayloadImport();
+		if (startupCompatCheckRequested || !bundledCompatPackBootstrapFinished || !canCheckCompatInBackground()) return;
+		startupCompatCheckRequested = true;
+		checkCompatPackUpdatesInBackground(false);
+	}
+
+	private boolean canCheckCompatInBackground() {
+		return compatReleaseRepository != null && !isFinishing() && !isDestroyed()
+			&& ExtraSettingsPreferences.isFirstRunSetupCompleted(this) && compatPackManager.isCompatPackEnabled();
+	}
+
+	private void maybeCheckCompatAfterPayloadImport() {
+		if (!bundledCompatPackBootstrapFinished || !canCheckCompatInBackground()) {
+			compatImportCheckPending = true;
+			return;
+		}
+		compatImportCheckPending = false;
+		new Thread(() -> {
+			LaunchProfileManager.LaunchProfile profile = launchProfileManager.getSelectedProfile();
+			if (profile == null || !profile.ready || profile.payload == null) return;
+			CompatPackManager.CompatPack local = compatPackManager.findBestMatch(profile.payload.manifest);
+			if (local != null && !compatPackManager.isOfflineBootstrapPack(local)) return;
+			runOnUiThreadIfActive(() -> {
+				if (canCheckCompatInBackground() && profile.id.equals(launchProfileManager.getSelectedProfileId())) {
+					checkCompatPackUpdatesInBackground(true);
+				}
+			});
+		}, "sts2-compat-import-check").start();
+	}
+
+	private void checkCompatPackUpdatesInBackground(boolean forceNetwork) {
+		if (compatReleaseRepository == null || isFinishing() || isDestroyed()) return;
+		if (compatReleaseChecking) {
+			if (forceNetwork && !compatReleaseForceInFlight) compatReleaseForceQueued = true;
+			return;
+		}
+		compatReleaseChecking = true;
+		compatReleaseForceInFlight = forceNetwork;
+		updateCompatReleaseDialog();
+		new Thread(() -> {
+			CompatPackReleaseIndex checked = null;
+			int message = 0;
+			try {
+				CompatPackReleaseRepository.CachedIndex cached = compatReleaseRepository.getCachedState();
+				runOnUiThreadIfActive(() -> publishCompatCache(cached.index, cached.lastCheckedUnix));
+				checked = compatReleaseRepository.fetchIndexIfNeeded(forceNetwork);
+			} catch (Exception exception) {
+				Log.w(TAG, "Official compatibility pack check failed.", exception);
+				message = exception instanceof CompatPackReleaseVerifier.TrustUnconfiguredException
+					? R.string.compat_online_trust_unconfigured : R.string.compat_online_check_failed;
+			}
+			CompatPackReleaseIndex result = checked;
+			int status = message;
+			long checkedAt = status == 0 ? compatReleaseRepository.getLastCheckedUnix() : 0L;
+			runOnUiThreadIfActive(() -> {
+				compatReleaseChecking = false;
+				compatReleaseCheckMessage = status;
+				boolean queued = compatReleaseForceQueued;
+				compatReleaseForceQueued = false;
+				if (status == 0) publishCompatCache(result, checkedAt);
+				else updateCompatReleaseDialog();
+				if (queued && (canCheckCompatInBackground() || compatReleaseDialog != null)) {
+					checkCompatPackUpdatesInBackground(true);
+				}
+			});
+		}, "sts2-compat-release-check").start();
+	}
+
+	private void publishCompatCache(CompatPackReleaseIndex index, long checkedAt) {
+		boolean changed = compatReleaseIndex != index;
+		compatReleaseIndex = index;
+		compatReleaseLastChecked = checkedAt;
+		updateCompatReleaseDialog();
+		if (changed && resumed && currentTabId == R.id.nav_versions && GameVersionManagerPage.isCompatTabSelected()) refreshCurrentScreen();
+	}
+
+	private void observeCompatReleaseDialog(Dialog dialog, Runnable render) {
+		if (compatReleaseDialog != null && compatReleaseDialog != dialog) compatReleaseDialog.dismiss();
+		compatReleaseDialog = dialog;
+		renderCompatReleaseDialog = render;
+		dialog.setOnDismissListener(unused -> {
+			if (compatReleaseDialog == dialog) {
+				compatReleaseDialog = null;
+				renderCompatReleaseDialog = null;
+			}
+		});
+		updateCompatReleaseDialog();
+	}
+
+	private void updateCompatReleaseDialog() {
+		if (resumed && compatReleaseDialog != null && compatReleaseDialog.isShowing() && !isFinishing() && !isDestroyed()) {
+			renderCompatReleaseDialog.run();
+		}
+	}
+
+	private void observeCompatLaunchDialog(Dialog dialog, LinearLayout online, CompatLaunchSelection selection, PayloadManager.Status payloadStatus,
+			List<CompatPackManager.CompatPack> installedPacks, boolean offlineWarning) {
+		class OnlineSection implements Runnable {
+			private CompatPackReleaseIndex matchedIndex;
+			private CompatPackReleaseRepository.PayloadRecommendation recommendation;
+
+			CompatPackReleaseRepository.PayloadRecommendation currentRecommendation() {
+				if (matchedIndex != compatReleaseIndex) {
+					matchedIndex = compatReleaseIndex;
+					recommendation = matchedIndex == null ? null : compatReleaseRepository.findBestRemoteReleaseForPayload(
+						matchedIndex, payloadStatus.manifest, BuildConfig.VERSION_CODE, installedPacks);
+				}
+				return recommendation;
+			}
+
+			@Override public void run() {
+				online.removeAllViews();
+				online.setVisibility(View.GONE);
+				if (online.getParent() == null || compatReleaseRepository == null || !selection.isCurrentScreen()) return;
+				GameSettingsActivity owner = GameSettingsActivity.this;
+				CompatPackReleaseRepository.PayloadRecommendation remote = currentRecommendation();
+				if (remote != null && remote.installable != null) {
+					CompatPackRelease release = remote.installable.release;
+					CompatPackReleaseTarget target = remote.installable.target;
+					String label = offlineWarning
+						? getString(R.string.compat_online_switch_launch, release.compatVersion, targetVersions(target))
+						: getString(R.string.compat_online_download_launch, release.compatVersion, Formatter.formatFileSize(owner, release.zipSizeBytes));
+					MaterialButton download = compatOnlineButton(R.string.compat_online_download, true);
+					download.setText(label);
+					download.setOnClickListener(v -> installCompatRelease(release, dialog, selection, target));
+					online.addView(download);
+				}
+				if (remote != null && remote.requiresLauncherUpdate != null) {
+					CompatPackRelease release = remote.requiresLauncherUpdate.release;
+					String message = release.minLauncherVersionCode > BuildConfig.VERSION_CODE
+						? getString(R.string.compat_online_launcher_required, release.compatVersion,
+							launcherVersionLabel(release.minLauncherVersionCode, release.minLauncherVersionName))
+						: getString(R.string.compat_launcher_required_schema);
+					MaterialCardView card = ExtraSettingsUi.card(owner);
+					LinearLayout body = ExtraSettingsUi.cardContent(owner, card);
+					body.addView(ExtraSettingsUi.body(owner, message));
+					body.addView(openOfficialLauncherButton());
+					ExtraSettingsUi.addSmallSpacing(online, card);
+				}
+				if (compatReleaseChecking && online.getChildCount() == 0) {
+					online.addView(ExtraSettingsUi.caption(owner, getString(R.string.compat_online_checking)));
+				}
+				if (online.getChildCount() > 0) online.setVisibility(View.VISIBLE);
+			}
+		}
+		OnlineSection section = new OnlineSection();
+		observeCompatReleaseDialog(dialog, section);
+		if (online.getParent() == null || compatReleaseRepository == null || compatReleaseChecking
+				|| compatReleaseCheckMessage == R.string.compat_online_trust_unconfigured || !selection.isCurrentScreen()) return;
+		long now = SystemClock.elapsedRealtime();
+		if (lastCompatLaunchDialogCheckElapsedMs >= 0L
+				&& now - lastCompatLaunchDialogCheckElapsedMs < COMPAT_LAUNCH_DIALOG_CHECK_DEBOUNCE_MS) return;
+		CompatPackReleaseRepository.PayloadRecommendation cached = section.currentRecommendation();
+		if (cached != null && cached.installable != null) return;
+		lastCompatLaunchDialogCheckElapsedMs = now;
+		checkCompatPackUpdatesInBackground(true);
+	}
+
+	@Override
+	public void requestOnlineCompatPacks() {
+		if (compatReleaseRepository == null || isFinishing() || isDestroyed() || busy) return;
+		BottomSheetDialog dialog = new BottomSheetDialog(this);
+		LinearLayout content = ExtraSettingsUi.vertical(this);
+		content.setPadding(ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 12), ExtraSettingsUi.dp(this, 24), ExtraSettingsUi.dp(this, 32));
+		content.addView(ExtraSettingsUi.text(this, R.string.compat_online_title, 22, ExtraSettingsUi.COLOR_ON_SURFACE, android.graphics.Typeface.BOLD));
+		MaterialButton refresh = compatOnlineButton(R.string.compat_online_refresh, false);
+		refresh.setOnClickListener(v -> checkCompatPackUpdatesInBackground(true));
+		ExtraSettingsUi.addSmallSpacing(content, refresh);
+		TextView lastChecked = ExtraSettingsUi.caption(this, "");
+		ExtraSettingsUi.addSmallSpacing(content, lastChecked);
+		TextView status = ExtraSettingsUi.body(this, "");
+		ExtraSettingsUi.addSmallSpacing(content, status);
+		LinearLayout releases = ExtraSettingsUi.vertical(this);
+		ExtraSettingsUi.addSmallSpacing(content, releases);
+		ScrollableBottomSheet.setContent(dialog, content);
+		dialog.show();
+		observeCompatReleaseDialog(dialog, () -> {
+			refresh.setEnabled(!compatReleaseChecking);
+			lastChecked.setText(compatReleaseLastChecked <= 0L ? getString(R.string.compat_online_never_checked)
+				: getString(R.string.compat_online_last_checked, java.text.DateFormat.getDateTimeInstance().format(new Date(compatReleaseLastChecked * 1000L))));
+			int notice = compatReleaseChecking ? R.string.compat_online_checking : compatReleaseCheckMessage;
+			boolean empty = compatReleaseIndex == null || compatReleaseIndex.releases.isEmpty();
+			if (notice == 0 && empty && compatReleaseLastChecked > 0) notice = R.string.compat_online_empty;
+			status.setVisibility(notice == 0 ? View.GONE : View.VISIBLE);
+			if (notice != 0) status.setText(notice);
+			releases.removeAllViews();
+			if (empty) return;
+			List<CompatPackManager.CompatPack> packs = compatPackManager.listInstalledPacks();
+			PayloadManager.Status payload = payloadManager.getStatus();
+			for (CompatPackRelease release : compatReleaseIndex.releases) {
+				ExtraSettingsUi.addSmallSpacing(releases, buildCompatReleaseCard(release, packs, payload));
+			}
+		});
+		if (!compatReleaseChecking) checkCompatPackUpdatesInBackground(true);
+	}
+
+	private View buildCompatReleaseCard(CompatPackRelease release, List<CompatPackManager.CompatPack> packs, PayloadManager.Status payload) {
+		MaterialCardView card = ExtraSettingsUi.card(this);
+		LinearLayout content = ExtraSettingsUi.cardContent(this, card);
+		content.addView(ExtraSettingsUi.text(this, getString(R.string.compat_online_release, release.compatVersion, release.tagName), 16,
+			ExtraSettingsUi.COLOR_ON_SURFACE, android.graphics.Typeface.BOLD));
+		content.addView(ExtraSettingsUi.caption(this, getString(R.string.compat_online_published,
+			TextUtils.isEmpty(release.publishedUtc) ? getString(R.string.unknown) : release.publishedUtc)));
+		Set<String> versions = new LinkedHashSet<>();
+		for (CompatPackReleaseTarget target : release.targets) {
+			if (target.versions.isEmpty()) versions.add(target.version);
+			else versions.addAll(target.versions);
+		}
+		content.addView(ExtraSettingsUi.body(this, getString(R.string.compat_online_supported, TextUtils.join(" / ", versions))));
+		boolean installed = isExactReleaseInstalled(release, packs);
+		if (installed) addCompatReleaseBadge(content, getString(R.string.compat_online_installed), ExtraSettingsUi.COLOR_PRIMARY);
+		if (payload.ready && compatReleaseRepository.findBestTargetForPayload(release, payload.manifest) != null) {
+			addCompatReleaseBadge(content, getString(R.string.compat_online_matches), ExtraSettingsUi.COLOR_PRIMARY);
+		}
+		if (!TextUtils.isEmpty(release.changelog)) ExtraSettingsUi.addSmallSpacing(content, ExtraSettingsUi.body(this, release.changelog));
+		if (!release.isInstallable(BuildConfig.VERSION_CODE)) {
+			addCompatReleaseBadge(content, launcherRequirement(release.minLauncherVersionCode, release.minLauncherVersionName), ExtraSettingsUi.COLOR_WARNING);
+			ExtraSettingsUi.addSmallSpacing(content, openOfficialLauncherButton());
+		} else if (!installed) {
+			MaterialButton install = compatOnlineButton(R.string.compat_online_download, false);
+			install.setOnClickListener(v -> requestOnlineCompatInstall(release));
+			ExtraSettingsUi.addSmallSpacing(content, install);
+		}
+		return card;
+	}
+
+	private void addCompatReleaseBadge(LinearLayout content, String text, int color) {
+		TextView badge = ExtraSettingsUi.text(this, text, 13, color, android.graphics.Typeface.BOLD);
+		int padding = ExtraSettingsUi.dp(this, 8);
+		badge.setPadding(padding, padding / 2, padding, padding / 2);
+		GradientDrawable background = new GradientDrawable();
+		background.setColor(ExtraSettingsUi.COLOR_SURFACE_VARIANT);
+		background.setCornerRadius(padding);
+		badge.setBackground(background);
+		LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+		params.topMargin = padding;
+		content.addView(badge, params);
+	}
+
+	private boolean isExactReleaseInstalled(CompatPackRelease release, List<CompatPackManager.CompatPack> packs) {
+		for (CompatPackReleaseTarget target : release.targets) {
+			boolean found = false;
+			for (CompatPackManager.CompatPack pack : packs) {
+				if (pack.targetId.equals(target.targetId) && isVerifiedInstalledTarget(release, pack)) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) return false;
+		}
+		return !release.targets.isEmpty();
+	}
+
+	private boolean isVerifiedInstalledTarget(CompatPackRelease release, CompatPackManager.CompatPack pack) {
+		org.json.JSONObject source = pack.manifest.optJSONObject("installed_source");
+		return pack.ready && release.packId.equals(pack.packId) && source != null
+			&& release.zipSha256.equalsIgnoreCase(source.optString("zip_sha256"));
+	}
+
+	@Override
+	public void requestOnlineCompatInstall(CompatPackRelease release) {
+		if (busy || isDestroyed() || isFinishing() || compatReleaseIndex == null || compatReleaseIndex.releases.isEmpty()) return;
+		if (!release.isInstallable(BuildConfig.VERSION_CODE)) {
+			showCompatLauncherUpdate(launcherRequirement(release.minLauncherVersionCode, release.minLauncherVersionName));
+			return;
+		}
+		boolean historical = !compatReleaseIndex.releases.get(0).tagName.equals(release.tagName);
+		for (CompatPackManager.CompatPack pack : compatPackManager.listInstalledPacks()) {
+			if (!pack.ready || !release.packId.equals(pack.packId)) continue;
+			Integer order = CompatPackVersionComparator.compare(release.compatRevision, release.compatVersion,
+				pack.manifest.optInt("compat_revision"), pack.compatVersion);
+			if (order == null || order < 0) historical = true;
+			break;
+		}
+		if (historical) {
+			new MaterialAlertDialogBuilder(this)
+				.setTitle(R.string.compat_online_rollback_title)
+				.setMessage(getString(R.string.compat_online_rollback_message, release.compatVersion))
+				.setNegativeButton(android.R.string.cancel, null)
+				.setPositiveButton(R.string.compat_online_download, (dialog, which) -> installCompatRelease(release, null, null, null))
+				.show();
+		} else {
+			installCompatRelease(release, null, null, null);
+		}
+	}
+
+	private void installCompatRelease(CompatPackRelease release, Dialog launchDialog, CompatLaunchSelection selection, CompatPackReleaseTarget target) {
+		if (busy || !resumed || isFinishing() || isDestroyed()) return;
+		if (selection != null && !isCurrentCompatLaunchDownload(release, target, launchDialog, selection)) return;
+		busy = true;
+		long foreground = compatForegroundGeneration;
+		CancellationSignal cancellation = new CancellationSignal();
+		compatDownloadCancellation = cancellation;
+		LinearLayout content = ExtraSettingsUi.vertical(this);
+		TextView label = ExtraSettingsUi.body(this, "");
+		ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+		progress.setMax(100);
+		progress.setIndeterminate(true);
+		content.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+		ExtraSettingsUi.addSmallSpacing(content, label);
+		label.setText(getString(R.string.compat_online_download_progress, Formatter.formatFileSize(this, 0), Formatter.formatFileSize(this, release.zipSizeBytes)));
+		AlertDialog dialog = ExtraSettingsUi.scrollableDialog(this, content)
+			.setTitle(getString(R.string.compat_online_download_title, release.compatVersion))
+			.setCancelable(false)
+			.setNegativeButton(android.R.string.cancel, null)
+			.create();
+		compatDownloadDialog = dialog;
+		dialog.show();
+		dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+			label.setText(R.string.compat_online_cancelling);
+			v.setEnabled(false);
+			cancellation.cancel();
+		});
+		new Thread(() -> {
+			try {
+				int[] lastPercent = {-1};
+				compatReleaseRepository.downloadAndInstallRelease(release, (downloaded, total) -> {
+					if (total <= 0) return;
+					int percent = (int) Math.min(100, downloaded * 100L / total);
+					if (percent == lastPercent[0]) return;
+					lastPercent[0] = percent;
+					runOnUiThreadIfActive(() -> {
+						if (compatDownloadDialog != dialog || cancellation.isCanceled()) return;
+						progress.setIndeterminate(percent == 100);
+						progress.setProgress(percent);
+						label.setText(percent == 100 ? getString(R.string.compat_online_installing)
+							: getString(R.string.compat_online_download_progress, Formatter.formatFileSize(this, downloaded), Formatter.formatFileSize(this, total)));
+					});
+				}, cancellation);
+				runOnUiThreadIfActive(() -> finishCompatDownload(dialog, release, launchDialog, selection, target, foreground, cancellation.isCanceled(), null));
+			} catch (Exception exception) {
+				boolean cancelled = cancellation.isCanceled() || exception instanceof OperationCanceledException;
+				if (!cancelled) Log.w(TAG, "Official compatibility pack installation failed.", exception);
+				runOnUiThreadIfActive(() -> finishCompatDownload(dialog, release, launchDialog, selection, target, foreground, cancelled || cancellation.isCanceled(), exception));
+			}
+		}, "sts2-compat-release-install").start();
+	}
+
+	private void finishCompatDownload(AlertDialog progress, CompatPackRelease release, Dialog launchDialog, CompatLaunchSelection selection,
+			CompatPackReleaseTarget target, long foreground, boolean cancelled, Exception failure) {
+		if (compatDownloadDialog != progress) return;
+		compatDownloadCancellation = null;
+		compatDownloadDialog = null;
+		busy = false;
+		progress.dismiss();
+		if (!resumed || foreground != compatForegroundGeneration) {
+			if (failure == null && launchDialog != null) launchDialog.dismiss();
+			return;
+		}
+		if (failure != null) {
+			if (cancelled) showMessage(getString(R.string.compat_online_install_cancelled));
+			else if (failure instanceof CompatPackManager.LauncherUpdateRequiredException) showError(failure);
+			else new MaterialAlertDialogBuilder(this)
+				.setMessage(R.string.compat_online_install_failed)
+				.setPositiveButton(android.R.string.ok, null)
+				.show();
+			return;
+		}
+		if (selection != null && !cancelled) {
+			LaunchProfileManager.LaunchProfile current = foreground == compatForegroundGeneration && launchDialog.isShowing()
+				? selection.current(release, target) : null;
+			CompatPackManager.CompatPack installed = current == null ? null : findVerifiedLaunchTarget(release, target, current);
+			if (installed != null) {
+				try {
+					if (bindCompatAndLaunch(launchDialog, selection, installed, release, target)) return;
+				} catch (Exception exception) {
+					showError(exception);
+					return;
+				}
+			}
+			launchDialog.dismiss();
+			showMessage(getString(R.string.compat_online_selection_changed));
+		} else {
+			if (launchDialog != null) launchDialog.dismiss();
+			showMessage(getString(R.string.compat_online_installed_done, release.compatVersion));
+		}
+		refreshCurrentScreen();
+		updateCompatReleaseDialog();
+	}
+
+	private boolean isCurrentCompatLaunchDownload(CompatPackRelease release, CompatPackReleaseTarget target,
+			Dialog launchDialog, CompatLaunchSelection selection) {
+		LaunchProfileManager.LaunchProfile current = selection.current(null, null);
+		if (current == null || !launchDialog.isShowing()) return false;
+		List<CompatPackManager.CompatPack> packs = compatPackManager.listInstalledPacks();
+		CompatPackManager.CompatPack local = compatPackManager.findBestMatch(current.payload.manifest, packs);
+		CompatPackReleaseRepository.RemoteMatch match = compatReleaseRepository.findBestRemoteReleaseForPayload(
+			compatReleaseIndex, current.payload.manifest, BuildConfig.VERSION_CODE, packs).installable;
+		if ((local == null || compatPackManager.isOfflineBootstrapPack(local)) && match != null
+			&& release.tagName.equals(match.release.tagName) && release.zipSha256.equals(match.release.zipSha256)
+			&& target.targetId.equals(match.target.targetId)) return true;
+		launchDialog.dismiss();
+		if (selection.current(null, null) != null) launchGame();
+		return false;
+	}
+
+	private CompatPackManager.CompatPack findVerifiedLaunchTarget(CompatPackRelease release, CompatPackReleaseTarget target, LaunchProfileManager.LaunchProfile profile) {
+		for (CompatPackManager.CompatPack pack : compatPackManager.listInstalledPacks()) {
+			if (pack.targetId.equals(target.targetId) && isVerifiedInstalledTarget(release, pack)
+				&& compatPackManager.isPackCompatibleWithPayload(pack, profile.payload.manifest)) return pack;
+		}
+		return null;
+	}
+
+	private String targetVersions(CompatPackReleaseTarget target) {
+		if (!target.versions.isEmpty()) return TextUtils.join(" / ", target.versions);
+		return TextUtils.isEmpty(target.version) ? target.displayName : target.version;
+	}
+
+	private String launcherRequirement(int minLauncherCode, String minLauncherName) {
+		if (minLauncherCode <= BuildConfig.VERSION_CODE) return getString(R.string.compat_launcher_required_schema);
+		return getString(R.string.compat_launcher_required_version, launcherVersionLabel(minLauncherCode, minLauncherName));
+	}
+
+	private String launcherVersionLabel(int minLauncherCode, String minLauncherName) {
+		return TextUtils.isEmpty(minLauncherName) ? getString(R.string.compat_online_launcher_code, minLauncherCode) : minLauncherName;
+	}
+
+	private MaterialButton compatOnlineButton(int label, boolean filled) {
+		MaterialButton button = filled ? ExtraSettingsUi.filledButton(this, label, R.drawable.ic_download_24) : ExtraSettingsUi.outlineButton(this, label, 0);
+		button.setSingleLine(false);
+		button.setEllipsize(null);
+		button.setAllCaps(false);
+		button.setMinHeight(ExtraSettingsUi.dp(this, 48));
+		return button;
+	}
+
+	private MaterialButton openOfficialLauncherButton() {
+		MaterialButton button = compatOnlineButton(R.string.compat_online_open_launcher, false);
+		button.setOnClickListener(v -> openUrl(ExtraSettingsUpdateChecker.RELEASES_URL));
+		return button;
+	}
+
+	private void showCompatLauncherUpdate(String requirement) {
+		if (isFinishing() || isDestroyed()) return;
+		new MaterialAlertDialogBuilder(this)
+			.setMessage(requirement)
+			.setNegativeButton(android.R.string.cancel, null)
+			.setPositiveButton(R.string.compat_online_open_launcher, (dialog, which) -> openUrl(ExtraSettingsUpdateChecker.RELEASES_URL))
 			.show();
 	}
 
@@ -1769,17 +2455,12 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		if (busy || cleanExitMaintenanceChecked) {
 			return;
 		}
-		boolean shouldPushSteam = SteamSettings.shouldPushAfterCleanExit(this) && SteamAuthStore.readAuthMaterial(this) != null;
-		boolean shouldPushWebDav = WebDavSettings.shouldPushAfterCleanExit(this) && WebDavSettings.isConfigured(this);
-		if (!SteamCleanExitTracker.consumeIfRecent(this)) {
-			cleanExitMaintenanceChecked = true;
-			return;
-		}
+		// Check the small, single-use marker before opening either credential store.
 		cleanExitMaintenanceChecked = true;
-		runCleanExitSaveMaintenance(shouldPushSteam, shouldPushWebDav);
+		if (SteamCleanExitTracker.consumeIfRecent(this)) runCleanExitSaveMaintenance();
 	}
 
-	private void runCleanExitSaveMaintenance(boolean shouldPushSteam, boolean shouldPushWebDav) {
+	private void runCleanExitSaveMaintenance() {
 		if (busy) {
 			return;
 		}
@@ -1790,6 +2471,9 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		new Thread(() -> {
 			List<String> results = new ArrayList<>();
 			try {
+				boolean shouldPushSteam = SteamSettings.shouldPushAfterCleanExit(this) && SteamAuthStore.readAuthMaterial(this) != null;
+				WebDavSettings.Config webDav = WebDavSettings.readConfig(this);
+				boolean shouldPushWebDav = webDav.isConfigured() && WebDavSettings.CLOUD_MODE_FULL_AUTO.equals(webDav.cloudMode);
 				runOnUiThreadIfActive(() -> progressDialog.setProgress(0, getString(R.string.status_busy_create_local_save_snapshot)));
 				new LocalSaveSnapshotManager(this).createAutomaticSnapshot("clean-exit");
 				if (shouldPushSteam) {
@@ -1957,50 +2641,45 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		}
 		busy = true;
 		showMessage(getString(R.string.status_busy_prepare_launch));
-		new Thread(() -> {
-			try {
-				createPreLaunchLocalSaveSnapshotIfNeeded();
-				new GameLaunchPreparationManager(this).prepareForLaunch();
-				runOnUiThread(() -> {
-					busy = false;
-					Intent intent = GodotApp.createLaunchIntent(this, true);
-					intent.putExtra("launch_prepared", true);
-					startActivity(intent);
-					finish();
-				});
-			} catch (Exception exception) {
-				runOnUiThread(() -> {
-					busy = false;
-					showError(exception);
-				});
-			}
-		}, "sts2-launch-prepare").start();
+		GameLaunchPreparationManager preparation = new GameLaunchPreparationManager(this);
+		cancelLaunchPreparation = ModInstallReadiness.run(this, () -> {
+			createPreLaunchLocalSaveSnapshotIfNeeded();
+			preparation.prepareForLaunch();
+		}, () -> Snackbar.make(findViewById(android.R.id.content), R.string.mod_install_waiting, Snackbar.LENGTH_INDEFINITE)
+			.setAction(android.R.string.cancel, v -> {
+				if (cancelLaunchPreparation != null) cancelLaunchPreparation.run();
+				cancelLaunchPreparation = null;
+				busy = false;
+			}).show(), () -> {
+			cancelLaunchPreparation = null;
+			busy = false;
+			startActivity(preparation.preparedIntent(GodotApp.createLaunchIntent(this, true)));
+			finish();
+		}, exception -> {
+			cancelLaunchPreparation = null;
+			busy = false;
+			showError(exception);
+		});
 	}
 
 	private void installBundledCompatPacksInBackground(boolean showResult) {
 		if (showResult) {
 			runAsyncOperation(getString(R.string.status_busy_install_bundled_compat), () -> {
-				int count = compatPackManager.installBundledCompatPacks();
-				return getString(R.string.status_install_bundled_compat_done, count);
+				CompatPackManager.BundledInstallResult result = compatPackManager.installBundledCompatPacksWithResult();
+				String installed = getString(R.string.status_install_bundled_compat_done, result.changedCount);
+				if (!result.preservedNewerOrExternal) return installed;
+				String preserved = getString(R.string.compat_bundled_preserved);
+				return result.changedCount == 0 ? preserved : installed + "\n" + preserved;
 			});
 			return;
 		}
 		new Thread(() -> {
 			try {
 				compatPackManager.installBundledCompatPacks();
-				runOnUiThread(() -> {
-					bundledCompatPackBootstrapFinished = true;
-					refreshCurrentScreen();
-					runPendingLauncherDirectLaunch();
-					runPendingCompatRecommendationLaunch();
-				});
+				runOnUiThreadIfActive(() -> finishCompatBootstrap(true));
 			} catch (Exception exception) {
 				Log.w(TAG, "Unable to install bundled compatibility packs.", exception);
-				runOnUiThread(() -> {
-					bundledCompatPackBootstrapFinished = true;
-					runPendingLauncherDirectLaunch();
-					runPendingCompatRecommendationLaunch();
-				});
+				runOnUiThreadIfActive(() -> finishCompatBootstrap(false));
 			}
 		}, "sts2-compat-bootstrap").start();
 	}
@@ -2046,9 +2725,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 			cancelParams.topMargin = ExtraSettingsUi.dp(GameSettingsActivity.this, 20);
 			content.addView(cancelButton, cancelParams);
 
-			dialog = new MaterialAlertDialogBuilder(GameSettingsActivity.this)
-				.setView(content)
-				.create();
+			dialog = ExtraSettingsUi.scrollableDialog(GameSettingsActivity.this, content).create();
 			dialog.setCancelable(false);
 			dialog.setCanceledOnTouchOutside(false);
 			cancelButton.setOnClickListener(v -> {
@@ -2221,7 +2898,10 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 
 	@Override
 	public void refreshCurrentScreen() {
-		if (contentFrame != null) {
+		if (isFinishing() || isDestroyed()) return;
+		if (currentTabId == R.id.nav_game && homePage != null) {
+			homePage.refresh();
+		} else if (contentFrame != null) {
 			int scrollY = captureScrollY(contentFrame);
 			openTab(currentTabId);
 			restoreScrollY(scrollY);
@@ -2237,11 +2917,9 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 		if (scrollY <= 0 || contentFrame == null) {
 			return;
 		}
-		contentFrame.post(() -> {
-			ScrollView scrollView = findScrollView(contentFrame);
-			if (scrollView == null) {
-				return;
-			}
+		ScrollView scrollView = findScrollView(contentFrame);
+		if (scrollView == null) return;
+		scrollView.post(() -> {
 			if (scrollView.getHeight() > 0 && scrollView.getChildCount() > 0 && scrollView.getChildAt(0).getHeight() > 0) {
 				scrollView.post(() -> scrollToRestoredY(scrollView, scrollY));
 				return;
@@ -2294,6 +2972,14 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 
 	@Override
 	public void showError(Exception exception) {
+		if (exception instanceof ModInstallStore.BusyException) {
+			showMessage(getString(R.string.mod_install_busy));
+			return;
+		}
+		if (exception instanceof CompatPackManager.LauncherUpdateRequiredException required) {
+			showCompatLauncherUpdate(launcherRequirement(required.minLauncherVersionCode, required.minLauncherVersionName));
+			return;
+		}
 		String message = getString(R.string.error_operation_failed) + ": " + (exception.getMessage() == null ? exception.toString() : exception.getMessage());
 		showSnackbar(message, Snackbar.LENGTH_LONG);
 		refreshCurrentScreen();
@@ -2371,6 +3057,10 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 
 	@Override
 	public void onBackPressed() {
+		if (!directoriesReady) {
+			finish();
+			return;
+		}
 		if (!ExtraSettingsPreferences.isFirstRunSetupCompleted(this)) {
 			new MaterialAlertDialogBuilder(this)
 				.setTitle(R.string.welcome_exit_title)
@@ -2378,6 +3068,7 @@ public class GameSettingsActivity extends AppCompatActivity implements ExtraSett
 				.setNegativeButton(android.R.string.cancel, null)
 				.setPositiveButton(R.string.welcome_enter_settings, (dialog, which) -> {
 					ExtraSettingsPreferences.setFirstRunSetupCompleted(this, true);
+					maybeCheckCompatOnStartup();
 					showMainShell();
 				})
 				.show();
