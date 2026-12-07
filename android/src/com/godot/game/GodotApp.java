@@ -215,6 +215,8 @@ public class GodotApp extends GodotActivity {
 			Log.w(TAG, "FMOD init failed; continuing so launcher diagnostics remain available.", throwable);
 		}
 		// TASK-099: fork port - inject Mono SGen GC params before engine init (issue #94 item 2).
+		// Bisect exoneration (2026-12-08): frame-time regression was the lost fullscreen_render_size
+		// setting, not the GC params; injection restored to the fork designed state.
 		configureMonoGcParams();
 		logGodotAppLaunchSnapshot("onCreate_before_super");
 	}
