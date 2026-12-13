@@ -615,11 +615,28 @@ final class HighRefreshRateController {
 		float bestExactDistance = Float.MAX_VALUE;
 		float bestAlternativeRefreshRate = 0.0f;
 		float bestAlternativeDistance = Float.MAX_VALUE;
+		// A mode that carries 60 fps as an exact multiple (120 Hz here). The system
+		// refuses the exact-60 mode when the peak refresh rate is 144 Hz and falls back
+		// to 144 Hz, whose 60 fps vote is quantized to 144/3 = 48 Hz. A 120 Hz mode sits
+		// inside that peak and divides 60 exactly, so it is preferred when present.
+		Display.Mode bestMultipleMode = null;
+		float bestMultipleRefreshRate = 0.0f;
 
 		if (current != null && isWithinRefreshRate(current.getRefreshRate(), TARGET_60_HZ)) {
 			bestExactMode = current;
 			bestExactRefreshRate = current.getRefreshRate();
 			bestExactDistance = Math.abs(bestExactRefreshRate - TARGET_60_HZ);
+		}
+		// Only ask for a multiple-of-60 mode while the system is already in one. With a
+		// 144 Hz system mode the request is refused and the fallback vote becomes 144/2 =
+		// 72 Hz, which judders a 60 fps target (measured 25.6 fps versus ~50 fps for the
+		// exact-60 request). When the system mode is 120 or 60 the 120 Hz request is
+		// honored and carries 60 fps exactly.
+		boolean allowMultiple = currentModeRefreshRate > 0.0f && isMultipleOfSixty(currentModeRefreshRate);
+		if (allowMultiple && current != null && isMultipleOfSixty(current.getRefreshRate())
+				&& current.getRefreshRate() > bestMultipleRefreshRate) {
+			bestMultipleMode = current;
+			bestMultipleRefreshRate = current.getRefreshRate();
 		}
 		for (Display.Mode mode : modes) {
 			if (mode == null || !isSamePhysicalSize(mode, currentWidth, currentHeight)) {
@@ -634,6 +651,10 @@ final class HighRefreshRateController {
 					bestExactDistance = distance;
 				}
 			}
+			if (allowMultiple && isMultipleOfSixty(refreshRate) && refreshRate > bestMultipleRefreshRate) {
+				bestMultipleMode = mode;
+				bestMultipleRefreshRate = refreshRate;
+			}
 			float alternativeRefreshRate = closestAlternativeRefreshRate(mode, TARGET_60_HZ);
 			if (alternativeRefreshRate > 0.0f) {
 				float distance = Math.abs(alternativeRefreshRate - TARGET_60_HZ);
@@ -644,6 +665,19 @@ final class HighRefreshRateController {
 			}
 		}
 
+		if (bestMultipleMode != null) {
+			return new ModeChoice(
+				RefreshRateMode.HZ60,
+				true,
+				bestMultipleMode.getModeId(),
+				bestMultipleRefreshRate,
+				bestMultipleMode.getPhysicalWidth(),
+				bestMultipleMode.getPhysicalHeight(),
+				currentRefreshRate,
+				currentModeId,
+				currentModeRefreshRate,
+				"multiple-of-60hz-mode");
+		}
 		if (bestExactMode != null) {
 			return new ModeChoice(
 				RefreshRateMode.HZ60,
@@ -687,6 +721,14 @@ final class HighRefreshRateController {
 				"current-display-60hz");
 		}
 		return ModeChoice.unsupported(RefreshRateMode.HZ60, currentRefreshRate);
+	}
+
+	private static boolean isMultipleOfSixty(float refreshRate) {
+		if (refreshRate <= 0.0f) {
+			return false;
+		}
+		float steps = refreshRate / TARGET_60_HZ;
+		return steps >= 2.0f - 0.01f && Math.abs(steps - Math.round(steps)) <= 0.01f;
 	}
 
 	private static boolean isSamePhysicalSize(Display.Mode mode, int width, int height) {
