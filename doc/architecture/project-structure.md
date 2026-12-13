@@ -65,7 +65,7 @@ s2_re/
 - `DisplaySettingsPatches` / `UiScalePatches`：compat 根 Window 的逻辑缩放统一为 `CanvasItems`，前者是 `ContentScaleMode` / `ContentScaleAspect` / `ContentScaleSize` 的唯一协调者。自动比例使用原版 UI scale target，固定比例使用对应 fixed target，`global_scale` 独立作为 `ContentScaleFactor`；`fullscreen_render_size` 不参与逻辑 owner 选择，而是在游戏内修改后立即调整根 renderer render target。compat 会先完成所有高层 `ContentScale*` setter，再只通过 `RenderingServer.ViewportSetRenderDirectToScreen(false)`、`ViewportSetSize()` 与 `ViewportSetGlobalCanvasTransform()` 写入 renderer 侧目标；scene `Window`、输入变换和 Android `Surface` 都保持不变，也绝不调用 `SurfaceHolder.setFixedSize()` 或 `ViewportAttachToScreen()`。`0x0` 会恢复当前 native attachment 尺寸与原始 canvas transform。非零预设按当前 native attachment 宽高比以 Expand 语义覆盖请求矩形，例如 native `2400x1080` 选择 `1280x720` 时实际 render target 为 `1600x720`；自定义目标长边上限为 `max(4096, native 长边)`。根窗口 `SizeChanged`、应用 resume 和一致性 repair 后都会重投 renderer 状态，避免高层 setter 或窗口重建覆盖动态分辨率。
 - `ExtendedMultiplayerRoomPatches`：只处理超过四人的客户端房间 UI 四槽限制，不改变玩法或网络状态。宝箱按同步器当前遗物数动态实例化 holder、用可见槽位保护本地默认焦点并按玩家数分散奖励/剪刀石头布手势；休息点在原版 `_Ready()` 的玩家索引循环前创建有序角色容器。四人及以下保持原版布局；其他原版界面仍可能包含四人假设，因此 `max_multiplayer_players > 4` 仍标记为实验功能。
 - `CombatVfxPoolPatches`：当前战斗房间内的显式白名单池，仅正常完成后保留伤害数字/命中火花/小刀/大斩击/火焰爆发，空闲上限 16/8/8/2/2；超额并发仍完整创建。新增两族均为已核对的 Node2D/粒子树，复位位置/缩放/颜色/可见性后重新 Ready、Restart 粒子并使用新 CTS；未知节点/子脚本及其他 owner 的工厂、生命周期或 tint 修改走原版路径。保留逐播放租约、外部移除销毁和离房释放，不全局枚举 VFX、不保留启动预热备件、不改预加载或 GC。
-- `godot-debug-menu` overlay：打包进 `port-mod/overlay/addons/debug_menu/`，由设置页“系统”分区的性能显示开关控制，默认关闭；开启后下次启动显示 FPS、CPU/GPU frame graph 与渲染器/硬件信息。
+- `godot-debug-menu` overlay：打包进 `port-mod/overlay/addons/debug_menu/`，由设置页“系统 → 性能面板”四档单选控制：关闭（默认）、极简（FPS 数字）、简洁（FPS 数字与曲线）、完整（帧时间、CPU/GPU 图表与渲染器/硬件信息）。下次启动生效。
 
 ### 3.1 日志分析模块
 
@@ -94,15 +94,18 @@ s2_re/
 | Beta 旧测试 | `v0.111.0` | `.env` 的 `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT` | — | `original-v0.111.0` | `v0.111.0` | — |
 | 正式/稳定（当前） | `v0.111.1` | `.env` 的 `STS2_ORIGINAL_V1110_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1110_ROOT`（复用现有 v0.111.0 引用） | — | `original-v0.111.0` | `v0.111.1` | — |
 | Beta 旧测试 | `v0.113.0` / `v0.113.1` | `.env` 的 `STS2_ORIGINAL_V1130_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1130_ROOT`（历史名，指向 v0.113.1） | — | `original-v0.113.0` | `v0.113.0`（稳定 id，显示 v0.113.x） | — |
-| Beta 当前测试 | `v0.114.0` | `.env` 的 `STS2_ORIGINAL_V1140_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1140_ROOT` | — | `original-v0.114.0` | `v0.114.0` | — |
+| Beta 旧测试 | `v0.114.0` | `.env` 的 `STS2_ORIGINAL_V1140_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1140_ROOT` | — | `original-v0.114.0` | `v0.114.0` | — |
+| Beta 当前测试 | `v0.115.0` | `.env` 的 `STS2_ORIGINAL_V1150_REFERENCE_DIR` 或 `STS2_ORIGINAL_V1150_ROOT` | — | `original-v0.115.0` | `v0.115.0` | — |
 
 v0.109.1 与 v0.109.0 的托管 API/方法 IL 相同，资源变化仅为繁体中文本地化，因此共用同一个 variant；保留 target id 与 ReferenceFlavor 历史名称可避免已有 launch profile 失效。v0.110.0 修改了输入、联机版本信息、存档与部分玩法 API，因此使用独立 target；v0.110.1 的 compat 源码 IL 与 v0.110.0 等价，因此复用 `v0.110.0` target id 并显示为 v0.110.x。v0.111.0 再次使用独立 target：它把版本、ModelDb hash 与 MOD 校验移到 transport-level handshake，并要求构造 host/client service 时提供 `PeerVersionInfo`；其原版 DLL SHA-256 为 `0861bfa1df347538d932f22d580e75420f08082792eb914e53b4882764acdbe9`。
 
-官方内置 full family `v0.8.0` 与当前本地 matrix 都有 11 个 target。v0.111.1 stable / `public` 和 v0.111.0 beta / `public-beta` 仍是独立记录，共用 `original-v0.111.0`、现有 V1110 引用、`STS2_TARGET_1110`，无 V1111 变量。两版 API、运行时 IL 与依赖等价，但各有原版 DLL SHA、release 身份及 PCK；归档导入未记录 Steam 分支时，Workshop `auto` 仍分别回落到 `public` / `public-beta`。共享实现不保证 MOD 或跨版本 LAN 兼容。
+官方内置 full family `v0.8.1` 与本地 matrix 都有 12 个 target。v0.111.1 stable / `public` 和 v0.111.0 beta / `public-beta` 仍是独立记录，共用 `original-v0.111.0`、现有 V1110 引用、`STS2_TARGET_1110`，无 V1111 变量。两版 API、运行时 IL 与依赖等价，但各有原版 DLL SHA、release 身份及 PCK；归档导入未记录 Steam 分支时，Workshop `auto` 仍分别回落到 `public` / `public-beta`。共享实现不保证 MOD 或跨版本 LAN 兼容。
 
 v0.113.x 使用独立于 v0.111.0 的共享 target（稳定 id `v0.113.0`、`STS2_TARGET_1130`）：v0.113.0 新增 Blitz/Dread 模式与独立自定义标记，改变商店购买入口、宝箱 holder 布局与 atlas-aware blur；v0.113.1 虽修改玩法、存档及 tooltip 对齐 API，但兼容层使用的合约与所有 scene/material/shader 条目不变，因此两版共用 variant，不改运行时补丁。两版 DLL SHA-256 分别为 `a6cc282c52b96ad2e01d5692b1144b33aa8e3ba4e969582f648ecb13b2f751d7` / `62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`。编译引用使用 v0.113.1，保留历史 V1130 变量/flavor 和既有 profile；LAN 始终使用各自 payload 的原版握手与消息表，共享 target 不代表两版可互联或普通 MOD API 完全相同。
 
 v0.114.0 使用同一 family 包中的独立 target、DLL SHA 与 `original-v0.114.0` 原版引用。它复用 `STS2_TARGET_1130` 的 Android patch 路径，但不合并到 `v0.113.x`：原版热键 API、宝箱投票消息及 PCK 均有变化，继续由实际 payload 实现。
+
+v0.115.0 也保留独立 target、DLL SHA 和原版引用，沿用 `STS2_TARGET_1130` 的宝箱布局、LAN 路由与 atlas-aware blur。原版新增 `WongoPoints` 联机序列化字段，继续由原版处理；不支持以 v0.114.0 联机互测代替同版本验证。
 
 `port-mod` 默认跟踪 `main`。APK 打包统一调用 `stage-bundled-compat-artifacts.sh`，默认验签并原样内置 [`bundled-compat-release.json`](../../tools/android/bundled-compat-release.json) 固定的官方 schema 2 ZIP，另 stage `offline-bootstrap/` 生成的 `sts2-android-offline-bootstrap.zip`。本地调试用 `COMPAT_PACK_BUILD_MODE=matrix`，从当前 checkout 的 `port-mod/targets/active/*/target.json` 编译 full family；compile gate 引用目录由 `.env` 解析后以 `CompatReferenceDir` 传给 MSBuild，不需要提交个人 symlink。legacy 内置兼容包列表仍由 `tools/android/bundled-compat-packs.json` 控制，仅在 `COMPAT_PACK_BUILD_MODE=legacy` 时为各分支构建 schema 1 zip。
 
