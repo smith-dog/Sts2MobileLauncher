@@ -218,6 +218,9 @@ public class GodotApp extends GodotActivity {
 		// Bisect exoneration (2026-12-08): frame-time regression was the lost fullscreen_render_size
 		// setting, not the GC params; injection restored to the fork designed state.
 		configureMonoGcParams();
+		// TASK-099: pin the system peak refresh rate to 120 Hz so the 60 Hz lock is not
+		// quantized to 144/3 = 48 Hz by a 144 Hz system peak.
+		DisplayRefreshRateGuard.ensureTargetPeak(this);
 		logGodotAppLaunchSnapshot("onCreate_before_super");
 	}
 
