@@ -131,6 +131,10 @@ public class GodotApp extends GodotActivity {
 	@Override
 	public void onCreate(Bundle savedInstanceState) {
 		Log.i(TAG, "DIAG GodotApp.onCreate begin savedInstanceState=" + (savedInstanceState != null) + " intent=" + describeIntent(getIntent()));
+		// TASK-099: pin the system peak refresh rate to 120 Hz before anything else. It has
+		// to run ahead of the first-run, prepared-root and verification early returns, or a
+		// normal launch (prepare -> deferLaunch -> relaunch) never reaches it.
+		DisplayRefreshRateGuard.reportAtLaunch(this);
 		if (!ExtraSettingsPreferences.isFirstRunSetupCompleted(this)) {
 			Log.i("GODOT", "First-run setup is incomplete; redirecting GodotApp launch to GameSettingsActivity.");
 			Intent settingsIntent = new Intent(this, GameSettingsActivity.class);
@@ -218,9 +222,6 @@ public class GodotApp extends GodotActivity {
 		// Bisect exoneration (2026-12-08): frame-time regression was the lost fullscreen_render_size
 		// setting, not the GC params; injection restored to the fork designed state.
 		configureMonoGcParams();
-		// TASK-099: pin the system peak refresh rate to 120 Hz so the 60 Hz lock is not
-		// quantized to 144/3 = 48 Hz by a 144 Hz system peak.
-		DisplayRefreshRateGuard.ensureTargetPeak(this);
 		logGodotAppLaunchSnapshot("onCreate_before_super");
 	}
 
@@ -709,6 +710,10 @@ public class GodotApp extends GodotActivity {
 	public void onResume() {
 		super.onResume();
 		if (redirectingBeforeEngine) return;
+		// Re-pin on every foreground return: the system peak can be changed from the
+		// settings app while the game sits in the background, and onCreate alone would
+		// leave the 60 Hz vote quantized to 144/3 = 48 Hz until the next cold start.
+		DisplayRefreshRateGuard.reportAtLaunch(this);
 		currentInstance = this;
 		currentResumed = true;
 		currentWindowFocused = hasWindowFocus();
