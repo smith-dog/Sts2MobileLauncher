@@ -20,6 +20,8 @@ out/
 
 # Local reproducible-build configuration
 .env
+# Local build-env variants: .env.jdk21 carries a release keystore password in clear text.
+.env.jdk21
 local.properties
 
 # Local/private inputs and generated payloads/compat packs
