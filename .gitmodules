@@ -1,4 +1,4 @@
 [submodule "port-mod"]
 	path = port-mod
-	url = https://github.com/ModinMobileSTS/sts2-android-compat.git
+	url = https://github.com/smith-dog/sts2-android-compat.git
 	branch = main
